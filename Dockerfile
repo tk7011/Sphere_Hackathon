@@ -3,6 +3,11 @@ COPY --from=ghcr.io/astral-sh/uv:0.10.6 /uv /uvx /bin/
 
 WORKDIR /app
 
+# System libraries CadQuery / OpenCASCADE / VTK need at import time
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libgl1 libglib2.0-0 libxrender1 libxext6 libsm6 libx11-6 \
+    && rm -rf /var/lib/apt/lists/*
+
 ENV UV_COMPILE_BYTECODE=1
 ENV UV_LINK_MODE=copy
 
