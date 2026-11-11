@@ -5,7 +5,7 @@ from pathlib import Path
 
 # OPENAI_BASE_URL and OPENAI_API_KEY are read by the OpenAI SDK itself.
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "")
-TIME_BUDGET_S = float(os.environ.get("TIME_BUDGET_S", 3600))  # whole run, all parts
+TIME_BUDGET_S = float(os.environ.get("TIME_BUDGET_S", 3600))  # whole run, all parts (hard limit 1 h; pipeline keeps 5 % reserve)
 MAX_CODER_ROUNDS = int(os.environ.get("MAX_CODER_ROUNDS", 3))  # loop A: crash / params off
 MAX_EYES_ROUNDS = int(os.environ.get("MAX_EYES_ROUNDS", 2))  # loop B: visual issues
 SCRIPT_TIMEOUT_S = 60  # one generated CadQuery script

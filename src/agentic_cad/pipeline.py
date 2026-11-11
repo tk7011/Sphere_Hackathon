@@ -49,7 +49,23 @@ class Part:
         self.masks = input_masks(self.case)
         if existing:  # an earlier run's output stays unless something scores higher
             self.offer(self.out, "existing", save=False)
-        self.offer(box, "fallback")
+        if not self._lazy():  # the box only competes when the lazy coder produced nothing
+            self.offer(box, "fallback")
+
+    def _lazy(self) -> bool:
+        """V0 lazy coder (visual hull + facts holes, facts build or bbox): official 0.693 on its own.
+        It becomes the candidate the LLM stages must beat."""
+        try:
+            import lazy_coder  # scripts/ is on sys.path when run as python scripts/main.py
+            case_dir = next(iter(self.case.views.values())).parent.parent
+            shape, how = lazy_coder.lazy_part(str(case_dir), str(self.dir))
+            step = self.dir / "lazy.stp"
+            lazy_coder.export_step(shape, str(step))
+        except Exception as exc:
+            self.log("lazy", ok=False, note=f"{type(exc).__name__}: {exc}")
+            return False
+        rep, scores, _, _ = self.offer(step, f"lazy:{how}")
+        return scores is not None
 
     def log(self, stage: str, **data) -> None:
         event = {"t": round(time.monotonic() - self.started, 1), "stage": stage, **data}
