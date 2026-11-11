@@ -30,10 +30,14 @@ def image(src: Path | Image.Image, max_px: int = config.IMAGE_PX) -> dict:
 def chat(system: str, parts: list, *, timeout: float, temperature: float = 0.2) -> str:
     """`parts` is a list of strings and image() parts, sent as one user message."""
     global _client
-    _client = _client or OpenAI(api_key=os.environ.get("OPENAI_API_KEY") or "EMPTY", max_retries=1)
+    # no SDK retry: a timed-out call retried would overrun the part deadline
+    _client = _client or OpenAI(api_key=os.environ.get("OPENAI_API_KEY") or "EMPTY", max_retries=0)
     content = [{"type": "text", "text": p} if isinstance(p, str) else p for p in parts]
     reply = _client.chat.completions.create(
         model=config.OPENAI_MODEL, temperature=temperature, timeout=max(1.0, min(timeout, config.LLM_TIMEOUT_S)),
+        max_tokens=config.MAX_TOKENS,
+        # Qwen3-style thinking writes thousands of tokens before the answer; vLLM ignores the flag for other models
+        extra_body={"chat_template_kwargs": {"enable_thinking": config.THINKING}},
         messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
     )
     return re.sub(r"<think>.*?</think>", "", reply.choices[0].message.content or "", flags=re.S).strip()
