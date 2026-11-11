@@ -89,21 +89,6 @@ def test_a_worse_candidate_never_replaces_the_output(one_case, monkeypatch):
     assert (one_case[1] / "test_case_3.stp").read_bytes() == best
 
 
-def test_extra_candidates_compete_with_the_fallback(one_case, monkeypatch):
-    monkeypatch.setattr(llm, "available", lambda: False)
-
-    def good(case_dir, step_path):
-        scope = {}
-        exec(BUSHING_SCRIPT.replace("OUTER", "127.0"), scope)
-        scope["cq"].exporters.export(scope["result"], str(step_path), exportType="STEP")
-
-    def broken(case_dir, step_path):
-        raise RuntimeError("builder crashed")
-
-    rows = pipeline.run_all(*one_case, extra_candidates={"broken": broken, "lazy": good})
-    assert rows[0]["best"] == "lazy" and rows[0]["total"] > 0.97
-
-
 def test_llm_failure_keeps_the_fallback(one_case, monkeypatch):
     def down(*args, **kwargs):
         raise ConnectionError("endpoint down")

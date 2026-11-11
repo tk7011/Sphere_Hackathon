@@ -64,9 +64,7 @@ uv run python scripts/main.py             # all practice parts -> artifacts/outp
 uv run python tools/eval_local.py         # score what is in artifacts/outputs
 ```
 
-`scripts/main.py` also offers the V0 lazy coder (`scripts/lazy_coder.py`: visual hull + holes from facts, no AI)
-as one more candidate per part, right after the bounding box. Without `OPENAI_BASE_URL` and `OPENAI_MODEL`
-the run stops there: no LLM stages. Candidates, scripts,
+Without `OPENAI_BASE_URL` and `OPENAI_MODEL` the run writes the fallback boxes only. Candidates, scripts,
 comparison images and `log.jsonl` per part go to `<tmp>/sphere/<case>/`.
 
 **Time budget:** `TIME_BUDGET_S` (default 3600 s for the whole run, 5 % reserve, split evenly over the parts).

@@ -28,9 +28,8 @@ def evaluate(step: Path, case: Case, masks: dict):
 class Part:
     """One test case. Creating it puts a valid .stp on disk; run() tries to beat it."""
 
-    def __init__(self, case: Case, output_dir: Path, extra_candidates: dict | None = None):
+    def __init__(self, case: Case, output_dir: Path):
         self.case = case
-        self.extra = extra_candidates or {}  # tag -> build(case_dir, step_path): cheap builders without LLM
         self.out = output_dir / f"{case.name}.stp"
         self.dir = config.WORK_DIR / case.name
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -51,13 +50,6 @@ class Part:
         if existing:  # an earlier run's output stays unless something scores higher
             self.offer(self.out, "existing", save=False)
         self.offer(box, "fallback")
-        for tag, build in self.extra.items():
-            step = self.dir / f"{tag}.stp"
-            try:
-                build(self.case.path, step)
-                self.offer(step, tag)
-            except Exception as exc:  # the box is already saved
-                self.log(tag, note=f"{type(exc).__name__}: {exc}")
 
     def log(self, stage: str, **data) -> None:
         event = {"t": round(time.monotonic() - self.started, 1), "stage": stage, **data}
@@ -132,19 +124,19 @@ def print_table(rows: list[dict]) -> None:
         print(f"{'mean':<24}{sum(r.get('total', 0) for r in rows) / len(rows):>11.3f}   (own proxies, not the hidden scorer)")
 
 
-def run_all(input_dir: Path, output_dir: Path, extra_candidates: dict | None = None) -> list[dict]:
+def run_all(input_dir: Path, output_dir: Path) -> list[dict]:
     budget_end = time.monotonic() + config.TIME_BUDGET_S * 0.95  # 5 % global reserve
     output_dir.mkdir(parents=True, exist_ok=True)
     config.WORK_DIR.mkdir(parents=True, exist_ok=True)
     parts = []
     for case in load_cases(input_dir):  # every part gets its fallback before any slow work starts
         try:
-            parts.append(Part(case, output_dir, extra_candidates))
+            parts.append(Part(case, output_dir))
         except Exception:
             traceback.print_exc()
 
     if not llm.available():
-        print("OPENAI_BASE_URL / OPENAI_MODEL not set: no LLM stages, only the fallback and the extra candidates")
+        print("OPENAI_BASE_URL / OPENAI_MODEL not set: fallback boxes only")
     for i, part in enumerate(parts):
         if llm.available() and part.case.complete:
             now = time.monotonic()

@@ -10,7 +10,6 @@ REQUIRED_FACTS = ("bounding_box_mm", "volume_mm3", "through_holes_genus")
 @dataclass
 class Case:
     name: str  # test_case_<n>
-    path: Path
     description: str
     facts: dict
     views: dict[str, Path]  # "view_0_front" -> png
@@ -52,7 +51,6 @@ def load_cases(input_dir: Path) -> list[Case]:
         context = case_dir / "context.png"
         cases.append(Case(
             name=case_dir.name,
-            path=case_dir,
             description=_read(case_dir / "description.md"),
             facts=facts if isinstance(facts, dict) else {},
             views={p.stem: p for p in sorted((case_dir / "images").glob("view_*.png"))},
