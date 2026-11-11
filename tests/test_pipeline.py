@@ -107,18 +107,23 @@ def test_parts_run_side_by_side(one_case, monkeypatch):
     assert [r["best"] for r in rows] == ["b0a0", "b0a0"], rows
 
 
-def test_planner_and_eyes_without_json_do_not_end_the_part(one_case, monkeypatch):
+def test_failed_planner_coder_and_eyes_replies_do_not_end_the_part(one_case, monkeypatch):
     good = BUSHING_SCRIPT.replace("OUTER", "127.0")
 
+    coder_replies = [ValueError("empty reply (finish_reason=length)"), good]
+
     def chat(system, parts, *, timeout, temperature=0.2, thinking=False):
-        if "CadQuery code" in system:
-            return "```python\n" + good + "```"
+        if "CadQuery code" in system and "CAD planner" not in system:
+            reply = coder_replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return "```python\n" + reply + "```"
         return "Let me think about the views first..."  # planner, eyes and the repair retry: no JSON
 
     monkeypatch.setattr(llm, "chat", chat)
     monkeypatch.setattr(llm, "available", lambda: True)
     rows = pipeline.run_all(*one_case)
-    assert rows[0]["best"] == "b0a0", rows
+    assert rows[0]["best"] == "b0a1", rows  # b0a0 was the cut-off reply
     notes = [e["note"] for e in log(config.WORK_DIR) if e["stage"] == "error"]
     assert [n.split(":")[0] for n in notes] == ["planner", "eyes"], notes
 

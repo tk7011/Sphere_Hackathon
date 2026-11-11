@@ -114,7 +114,11 @@ class Part:
                 if left() < config.MIN_STEP_S:
                     return self.log("time guard", note="part deadline reached")
                 tag = f"b{b}a{a}"
-                code = coder.write(self.case, checklist, code, feedback, left())
+                try:
+                    code = coder.write(self.case, checklist, code, feedback, left())
+                except Exception as exc:  # e.g. thinking used up MAX_TOKENS: counts as a failed try
+                    self.log("coder", tag=tag, ok=False, note=f"{type(exc).__name__}: {exc}")
+                    continue
                 step, error = sandbox.run_script(code, self.dir, tag, min(config.SCRIPT_TIMEOUT_S, max(left(), 1)))
                 if error:
                     feedback = "The script failed:\n" + error
