@@ -1,6 +1,7 @@
 """The whole chain on practice part 3, with the VLM replaced by canned replies, plus the sandbox."""
 import json
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,23 @@ def test_a_worse_candidate_never_replaces_the_output(one_case, monkeypatch):
     rows = pipeline.run_all(*one_case)
     assert rows[0]["best"] == "existing"
     assert (one_case[1] / "test_case_3.stp").read_bytes() == best
+
+
+def test_parts_run_side_by_side(one_case, monkeypatch):
+    shutil.copytree(one_case[0] / "test_case_3", one_case[0] / "test_case_30")
+    both_planning = threading.Barrier(2, timeout=60)  # breaks unless both parts plan at the same time
+    good = BUSHING_SCRIPT.replace("OUTER", "127.0")
+
+    def chat(system, parts, *, timeout, temperature=0.2):
+        if "CAD planner" in system:
+            both_planning.wait()
+            return '{"features": []}'
+        return "```python\n" + good + "```" if "CadQuery code" in system else '{"ok": true}'
+
+    monkeypatch.setattr(llm, "chat", chat)
+    monkeypatch.setattr(llm, "available", lambda: True)
+    rows = pipeline.run_all(*one_case)
+    assert [r["best"] for r in rows] == ["b0a0", "b0a0"], rows
 
 
 def test_llm_failure_keeps_the_fallback(one_case, monkeypatch):

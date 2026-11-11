@@ -1,11 +1,16 @@
 """Per-part orchestration: fallback -> planner -> coder/validator (loop A) -> render/proxies/eyes (loop B) -> select."""
 import json
+import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import coder, config, eyes, fallback, llm, planner, proxies, render, sandbox, select, validator
 from .io import Case, load_cases
+
+
+_OCC = threading.Lock()  # OpenCASCADE (STEP import, meshing) is not thread-safe; LLM calls and sandboxes run in parallel
 
 
 def input_masks(case: Case) -> dict:
@@ -76,7 +81,8 @@ class Part:
 
     def offer(self, step: Path, tag: str, save: bool = True):
         """Score a candidate; it replaces the output only with a higher proxy total."""
-        rep, scores, shots, ious = evaluate(step, self.case, self.masks)
+        with _OCC:
+            rep, scores, shots, ious = evaluate(step, self.case, self.masks)
         if scores is None:
             saved = False
         elif not save:
@@ -140,6 +146,15 @@ def print_table(rows: list[dict]) -> None:
         print(f"{'mean':<24}{sum(r.get('total', 0) for r in rows) / len(rows):>11.3f}   (own proxies, not the hidden scorer)")
 
 
+def _run(part: Part, deadline: float) -> None:
+    now = time.monotonic()
+    try:
+        part.run(deadline)
+    except Exception as exc:  # the best .stp so far is already on disk
+        part.log("error", note=f"{type(exc).__name__}: {exc}")
+    part.seconds += time.monotonic() - now
+
+
 def run_all(input_dir: Path, output_dir: Path) -> list[dict]:
     budget_end = time.monotonic() + config.TIME_BUDGET_S * 0.95  # 5 % global reserve
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -153,14 +168,10 @@ def run_all(input_dir: Path, output_dir: Path) -> list[dict]:
 
     if not llm.available():
         print("OPENAI_BASE_URL / OPENAI_MODEL not set: fallback boxes only")
-    for i, part in enumerate(parts):
-        if llm.available() and part.case.complete:
-            now = time.monotonic()
-            try:
-                part.run(now + (budget_end - now) / (len(parts) - i))  # unused time rolls over to later parts
-            except Exception as exc:  # the best .stp so far is already on disk
-                part.log("error", note=f"{type(exc).__name__}: {exc}")
-            part.seconds += time.monotonic() - now
+    todo = [p for p in parts if llm.available() and p.case.complete]
+    # all parts side by side, each until budget_end: vLLM batches their requests at almost the same speed per request
+    with ThreadPoolExecutor(max_workers=max(1, len(todo))) as pool:
+        list(pool.map(lambda part: _run(part, budget_end), todo))
 
     rows = [{"part": p.case.name, "best": p.best_tag, **p.scores, "seconds": p.seconds} for p in parts]
     (config.WORK_DIR / "summary.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
