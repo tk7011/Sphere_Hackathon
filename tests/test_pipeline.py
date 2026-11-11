@@ -1,0 +1,151 @@
+"""The whole chain on practice part 3, with the VLM replaced by canned replies, plus the sandbox."""
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from agentic_cad import coder, config, llm, pipeline, sandbox, validator
+from conftest import BUSHING_SCRIPT, INPUTS
+
+
+@pytest.fixture
+def one_case(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "WORK_DIR", tmp_path / "work")
+    (tmp_path / "work").mkdir()
+    shutil.copytree(INPUTS / "test_case_3", tmp_path / "in" / "test_case_3")
+    return tmp_path / "in", tmp_path / "out"
+
+
+def fake_vlm(monkeypatch, coder_replies, eyes_replies):
+    calls = []
+
+    def chat(system, parts, *, timeout, temperature=0.2):
+        stage = "planner" if "CAD planner" in system else "coder" if "CadQuery code" in system else "eyes"
+        calls.append((stage, parts))
+        if stage == "planner":
+            return 'Here is the plan: {"name": "bushing", "features": [], "targets": {"volume_mm3": 1}}'
+        if stage == "coder":
+            return "```python\n" + coder_replies.pop(0) + "```"
+        return json.dumps(eyes_replies.pop(0))
+
+    monkeypatch.setattr(llm, "chat", chat)
+    monkeypatch.setattr(llm, "available", lambda: True)
+    return calls
+
+
+def log(work: Path) -> list[dict]:
+    return [json.loads(line) for line in (work / "test_case_3" / "log.jsonl").read_text().splitlines()]
+
+
+def test_without_llm_every_part_gets_a_valid_fallback(one_case, monkeypatch):
+    monkeypatch.setattr(llm, "available", lambda: False)
+    rows = pipeline.run_all(*one_case)
+    assert [r["best"] for r in rows] == ["fallback"]
+    assert validator.load_solid(one_case[1] / "test_case_3.stp")[0] is not None
+
+
+def test_loops_a_and_b_end_in_the_correct_part(one_case, monkeypatch):
+    good, too_small = BUSHING_SCRIPT.replace("OUTER", "127.0"), BUSHING_SCRIPT.replace("OUTER", "100.0")
+    no_flange = good.replace("sleeve.union(flange)", "sleeve")
+    calls = fake_vlm(
+        monkeypatch,
+        coder_replies=["import cadquery as cq\nresult = cq.Workplane().box(1, 1, 1).fillet(9)\n",  # crashes
+                       too_small,  # valid solid, validator: volume off
+                       no_flange,  # still off -> loop A used up, eyes look at it
+                       good],
+        eyes_replies=[{"ok": False, "issues": [{"view": "view_0_front", "feature": "flange", "problem": "missing",
+                                                "fix": "add the flange d132.08 x 2.54 at the +X end"}]},
+                      {"ok": True, "issues": []}],
+    )
+    rows = pipeline.run_all(*one_case)
+
+    assert rows[0]["best"] == "b1a0" and rows[0]["total"] > 0.97, rows
+    assert validator.validate(one_case[1] / "test_case_3.stp", json.loads(
+        (INPUTS / "test_case_3" / "facts.json").read_text())).ok
+    events = log(config.WORK_DIR)
+    assert [e["stage"] for e in events] == ["candidate", "planner", "coder", "candidate", "candidate", "eyes",
+                                            "candidate", "eyes"]
+    assert events[1]["checklist"]["targets"]["volume_mm3"] == 177662.6  # copied from facts.json, not the model
+    coder_calls = [parts for stage, parts in calls if stage == "coder"]
+    assert len(coder_calls[0]) == 1  # first attempt: no previous script
+    assert "The script failed" in coder_calls[1][1]
+    assert "volume is" in coder_calls[2][1] and "must be 177662.60" in coder_calls[2][1]
+    assert "add the flange" in coder_calls[3][1] and no_flange in coder_calls[3][1]
+    eyes_call = [parts for stage, parts in calls if stage == "eyes"][0]
+    assert sum(isinstance(p, dict) for p in eyes_call) == 8  # one panel per view
+
+
+def test_a_worse_candidate_never_replaces_the_output(one_case, monkeypatch):
+    good = BUSHING_SCRIPT.replace("OUTER", "127.0")
+    fake_vlm(monkeypatch, coder_replies=[good], eyes_replies=[{"ok": True}])
+    pipeline.run_all(*one_case)
+    best = (one_case[1] / "test_case_3.stp").read_bytes()
+
+    monkeypatch.setattr(config, "MAX_EYES_ROUNDS", 0)
+    fake_vlm(monkeypatch, coder_replies=[BUSHING_SCRIPT.replace("OUTER", "100.0")] * 3, eyes_replies=[])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "existing"
+    assert (one_case[1] / "test_case_3.stp").read_bytes() == best
+
+
+def test_extra_candidates_compete_with_the_fallback(one_case, monkeypatch):
+    monkeypatch.setattr(llm, "available", lambda: False)
+
+    def good(case_dir, step_path):
+        scope = {}
+        exec(BUSHING_SCRIPT.replace("OUTER", "127.0"), scope)
+        scope["cq"].exporters.export(scope["result"], str(step_path), exportType="STEP")
+
+    def broken(case_dir, step_path):
+        raise RuntimeError("builder crashed")
+
+    rows = pipeline.run_all(*one_case, extra_candidates={"broken": broken, "lazy": good})
+    assert rows[0]["best"] == "lazy" and rows[0]["total"] > 0.97
+
+
+def test_llm_failure_keeps_the_fallback(one_case, monkeypatch):
+    def down(*args, **kwargs):
+        raise ConnectionError("endpoint down")
+
+    monkeypatch.setattr(llm, "chat", down)
+    monkeypatch.setattr(llm, "available", lambda: True)
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "fallback" and (one_case[1] / "test_case_3.stp").is_file()
+
+
+def test_part_deadline_stops_the_loops(one_case, monkeypatch):
+    monkeypatch.setattr(config, "TIME_BUDGET_S", 1.0)  # less than MIN_STEP_S per part
+    calls = fake_vlm(monkeypatch, coder_replies=[], eyes_replies=[])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "fallback" and calls == []
+
+
+def test_json_repair_retry(monkeypatch):
+    replies = ["not json at all", '<think>hm</think>{"ok": true}']
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: replies.pop(0))
+    assert llm.chat_json("s", ["p"], timeout=5) == {"ok": True}
+
+
+@pytest.mark.parametrize("example", sorted((Path(coder.__file__).parent / "examples").glob("*.py")), ids=lambda p: p.stem)
+def test_examples_build_one_valid_solid(example, tmp_path):
+    step, error = sandbox.run_script(example.read_text(), tmp_path, example.stem)
+    assert not error, error
+    assert validator.load_solid(step)[0] is not None
+
+
+def test_sandbox_reports_errors_and_timeouts(tmp_path):
+    assert "ZeroDivisionError" in sandbox.run_script("1 / 0\n", tmp_path, "crash")[1]
+    assert "named `result`" in sandbox.run_script("x = 1\n", tmp_path, "noresult")[1]
+    assert "timed out" in sandbox.run_script("while True:\n    pass\n", tmp_path, "loop", timeout=3)[1]
+
+
+def test_case_without_facts_still_gets_a_box(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "WORK_DIR", tmp_path / "work")
+    case_dir = tmp_path / "in" / "test_case_1"
+    case_dir.mkdir(parents=True)
+    (case_dir / "description.md").write_text("**Envelope:** 19.0 x 19.0 x 50.8 mm (X x Y x Z)")
+    (case_dir / "facts.json").write_text("{broken")
+    pipeline.run_all(tmp_path / "in", tmp_path / "out")
+    solid, _ = validator.load_solid(tmp_path / "out" / "test_case_1.stp")
+    assert round(solid.BoundingBox().zlen, 1) == 50.8

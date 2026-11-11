@@ -36,6 +36,44 @@ account).
 
 # Repo overview
 
+Our agent (Build Spec v2): design brief + `facts.json` + 8 views in, one STEP solid out.
+
+```
+fallback box -> planner (VLM, JSON checklist) -> coder (VLM, CadQuery script) -> validator (measured vs facts.json)
+             -> render (same 8 cameras) -> proxies (own score estimate) -> eyes (VLM, visual check) -> select + save
+```
+
+- Loop A: the script crashed or the measurements are off -> back to the coder with the exact deltas (max `MAX_CODER_ROUNDS`).
+- Loop B: the eyes found visual issues -> back to the coder with "fix only these" (max `MAX_EYES_ROUNDS`).
+- A valid `.stp` is on disk for every part from the first second (bounding box); it is only replaced by a
+  candidate with a higher proxy score.
+
+| path | what |
+| --- | --- |
+| `scripts/main.py` | entrypoint, calls `agentic_cad.pipeline.run_all()` |
+| `src/agentic_cad/pipeline.py` | per-part orchestration, time guard, logging |
+| `src/agentic_cad/{fallback,planner,coder,sandbox,validator,render,proxies,eyes,select}.py` | one file per stage |
+| `src/agentic_cad/prompts/`, `examples/` | VLM prompts and the CadQuery examples shown to the coder |
+| `src/agentic_cad/config.py` | all settings; env vars override |
+| `tools/eval_local.py` | score the `.stp` files in `artifacts/outputs` with our own proxies |
+
+```sh
+uv sync                                   # install
+uv run pytest                             # tests (no LLM needed)
+uv run python scripts/main.py             # all practice parts -> artifacts/outputs, prints the proxy table
+uv run python tools/eval_local.py         # score what is in artifacts/outputs
+```
+
+`scripts/main.py` also offers the V0 lazy coder (`scripts/lazy_coder.py`: visual hull + holes from facts, no AI)
+as one more candidate per part, right after the bounding box. Without `OPENAI_BASE_URL` and `OPENAI_MODEL`
+the run stops there: no LLM stages. Candidates, scripts,
+comparison images and `log.jsonl` per part go to `<tmp>/sphere/<case>/`.
+
+**Time budget:** `TIME_BUDGET_S` (default 3600 s for the whole run, 5 % reserve, split evenly over the parts).
+[Runtime limits](#runtime-limits) below says 20 minutes: if that holds, set `TIME_BUDGET_S=1140` in the Dockerfile.
+
+The proxy scores are our own estimate (Build Spec section 4), not the hidden scorer.
+
 # Submission format
 
 Your submission comprises of two parts: i) docker image containing your agent workflow, and ii) your output CAD .stp files. The docker image should be built from the root of the repo, and should contain all dependencies required to run your agent workflow. The output .stp files should be placed in the `artifacts/outputs` directory.

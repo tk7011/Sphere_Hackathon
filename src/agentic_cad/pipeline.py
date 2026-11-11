@@ -1,0 +1,160 @@
+"""Per-part orchestration: fallback -> planner -> coder/validator (loop A) -> render/proxies/eyes (loop B) -> select."""
+import json
+import time
+import traceback
+from pathlib import Path
+
+from . import coder, config, eyes, fallback, llm, planner, proxies, render, sandbox, select, validator
+from .io import Case, load_cases
+
+
+def input_masks(case: Case) -> dict:
+    return {view: render.input_mask(path) for view, path in case.views.items() if view in render.VIEWS}
+
+
+def evaluate(step: Path, case: Case, masks: dict):
+    """Validator, render and proxies for one STEP file. `scores` is None unless it is one valid solid."""
+    rep = validator.validate(step, case.facts)
+    if not rep.solid_ok:
+        return rep, None, {}, {}
+    mesh = render.tessellate(rep.shape)
+    shots = {view: render.render(mesh, view, case.bbox) for view in render.VIEWS}
+    ious = {view: render.iou(shots[view][1], mask) for view, mask in masks.items()}
+    scores = proxies.score(rep.bbox, rep.volume, rep.genus,
+                           [ious[v] for v in render.AXIS_VIEWS if v in ious], case.facts)
+    return rep, scores, shots, ious
+
+
+class Part:
+    """One test case. Creating it puts a valid .stp on disk; run() tries to beat it."""
+
+    def __init__(self, case: Case, output_dir: Path, extra_candidates: dict | None = None):
+        self.case = case
+        self.extra = extra_candidates or {}  # tag -> build(case_dir, step_path): cheap builders without LLM
+        self.out = output_dir / f"{case.name}.stp"
+        self.dir = config.WORK_DIR / case.name
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.best, self.best_tag, self.scores = None, "fallback", {}
+        self.started = time.monotonic()
+        self._fallback()
+        self.seconds = time.monotonic() - self.started  # run_all adds the LLM stages
+
+    def _fallback(self) -> None:
+        box = self.dir / "fallback.stp"
+        fallback.write_box(self.case.bbox, box)
+        existing = self.out.is_file() and validator.load_solid(self.out)[0] is not None
+        if not existing:
+            select.save_if_better(box, 0.0, self.out, None)  # before anything that could fail
+        if not self.case.complete:  # nothing to validate or score against
+            return self.log("fallback", note="facts.json incomplete: LLM stages skipped")
+        self.masks = input_masks(self.case)
+        if existing:  # an earlier run's output stays unless something scores higher
+            self.offer(self.out, "existing", save=False)
+        self.offer(box, "fallback")
+        for tag, build in self.extra.items():
+            step = self.dir / f"{tag}.stp"
+            try:
+                build(self.case.path, step)
+                self.offer(step, tag)
+            except Exception as exc:  # the box is already saved
+                self.log(tag, note=f"{type(exc).__name__}: {exc}")
+
+    def log(self, stage: str, **data) -> None:
+        event = {"t": round(time.monotonic() - self.started, 1), "stage": stage, **data}
+        with open(self.dir / "log.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(event, default=str) + "\n")
+        short = {k: v for k, v in data.items() if k in ("tag", "total", "saved", "ok", "note")}
+        print(f"  [{self.case.name}] {stage} {short}", flush=True)
+
+    def offer(self, step: Path, tag: str, save: bool = True):
+        """Score a candidate; it replaces the output only with a higher proxy total."""
+        rep, scores, shots, ious = evaluate(step, self.case, self.masks)
+        if scores is None:
+            saved = False
+        elif not save:
+            saved = True  # the file already is the output
+        else:
+            saved = select.save_if_better(step, scores["total"], self.out, self.best)
+        if saved:
+            self.best, self.best_tag, self.scores = scores["total"], tag, scores
+        self.log("candidate", tag=tag, ok=rep.ok, saved=saved, total=scores and scores["total"],
+                 scores=scores, feedback=rep.feedback)
+        return rep, scores, shots, ious
+
+    def run(self, deadline: float) -> None:
+        def left() -> float:
+            return deadline - time.monotonic()
+
+        if left() < config.MIN_STEP_S:
+            return self.log("time guard", note="no time left for this part")
+        checklist = planner.plan(self.case, left())
+        self.log("planner", checklist=checklist)
+        code = feedback = None
+        for b in range(config.MAX_EYES_ROUNDS + 1):
+            good = None  # last attempt of this round that is one valid solid
+            for a in range(config.MAX_CODER_ROUNDS):  # loop A: crash / params off
+                if left() < config.MIN_STEP_S:
+                    return self.log("time guard", note="part deadline reached")
+                tag = f"b{b}a{a}"
+                code = coder.write(self.case, checklist, code, feedback, left())
+                step, error = sandbox.run_script(code, self.dir, tag, min(config.SCRIPT_TIMEOUT_S, max(left(), 1)))
+                if error:
+                    feedback = "The script failed:\n" + error
+                    self.log("coder", tag=tag, ok=False, feedback=feedback)
+                    continue
+                rep, scores, shots, ious = self.offer(step, tag)
+                feedback = "The validator measured the solid: " + rep.feedback
+                if scores:
+                    good = (tag, code, rep, scores, shots, ious)
+                if rep.ok:
+                    break
+            if good is None or b == config.MAX_EYES_ROUNDS or left() < config.MIN_STEP_S:
+                return
+            tag, code, rep, scores, shots, ious = good
+            panels = {v: render.panel(p, *shots[v]) for v, p in self.case.views.items() if v in shots}
+            for view, img in panels.items():
+                img.save(self.dir / f"{tag}_{view}.png")
+            verdict = eyes.inspect(checklist, panels, ious, scores, left())  # loop B: visual issues
+            looks_ok = eyes.is_ok(verdict)
+            self.log("eyes", tag=tag, ok=looks_ok, verdict=verdict)
+            if looks_ok and rep.ok:
+                return
+            feedback = "\n".join(([] if rep.ok else ["The validator measured the solid: " + rep.feedback])
+                                 + ([] if looks_ok else [eyes.as_feedback(verdict)]))
+
+
+def print_table(rows: list[dict]) -> None:
+    cols = ["total", "volume", "surface", "dimensions", "holes"]
+    print(f"\n{'part':<14}{'best':<10}" + "".join(f"{c:>11}" for c in cols) + f"{'seconds':>9}")
+    for r in rows:
+        print(f"{r['part']:<14}{r['best']:<10}" + "".join(f"{r.get(c, 0):>11.3f}" for c in cols) + f"{r['seconds']:>9.1f}")
+    if rows:
+        print(f"{'mean':<24}{sum(r.get('total', 0) for r in rows) / len(rows):>11.3f}   (own proxies, not the hidden scorer)")
+
+
+def run_all(input_dir: Path, output_dir: Path, extra_candidates: dict | None = None) -> list[dict]:
+    budget_end = time.monotonic() + config.TIME_BUDGET_S * 0.95  # 5 % global reserve
+    output_dir.mkdir(parents=True, exist_ok=True)
+    config.WORK_DIR.mkdir(parents=True, exist_ok=True)
+    parts = []
+    for case in load_cases(input_dir):  # every part gets its fallback before any slow work starts
+        try:
+            parts.append(Part(case, output_dir, extra_candidates))
+        except Exception:
+            traceback.print_exc()
+
+    if not llm.available():
+        print("OPENAI_BASE_URL / OPENAI_MODEL not set: no LLM stages, only the fallback and the extra candidates")
+    for i, part in enumerate(parts):
+        if llm.available() and part.case.complete:
+            now = time.monotonic()
+            try:
+                part.run(now + (budget_end - now) / (len(parts) - i))  # unused time rolls over to later parts
+            except Exception as exc:  # the best .stp so far is already on disk
+                part.log("error", note=f"{type(exc).__name__}: {exc}")
+            part.seconds += time.monotonic() - now
+
+    rows = [{"part": p.case.name, "best": p.best_tag, **p.scores, "seconds": p.seconds} for p in parts]
+    (config.WORK_DIR / "summary.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    print_table(rows)
+    return rows

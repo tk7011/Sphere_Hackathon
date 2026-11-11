@@ -1,0 +1,15 @@
+"""All settings in one place. Everything here is frozen with the image; env vars override."""
+import os
+import tempfile
+from pathlib import Path
+
+# OPENAI_BASE_URL and OPENAI_API_KEY are read by the OpenAI SDK itself.
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "")
+TIME_BUDGET_S = float(os.environ.get("TIME_BUDGET_S", 3600))  # whole run, all parts
+MAX_CODER_ROUNDS = int(os.environ.get("MAX_CODER_ROUNDS", 3))  # loop A: crash / params off
+MAX_EYES_ROUNDS = int(os.environ.get("MAX_EYES_ROUNDS", 2))  # loop B: visual issues
+SCRIPT_TIMEOUT_S = 60  # one generated CadQuery script
+LLM_TIMEOUT_S = 240  # one LLM call
+MIN_STEP_S = 20  # do not start another LLM round with less time left for the part
+IMAGE_PX = 768  # longest side of images sent to the VLM
+WORK_DIR = Path(tempfile.gettempdir()) / "sphere"  # candidates and logs; only final .stp go to the output dir

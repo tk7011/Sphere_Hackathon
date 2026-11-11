@@ -1,0 +1,26 @@
+"""Stage 2: the VLM writes one CadQuery script that assigns the solid to `result`."""
+import json
+import re
+from pathlib import Path
+
+from . import llm
+from .io import Case
+
+_HERE = Path(__file__).parent
+SYSTEM = (_HERE / "prompts" / "coder.md").read_text(encoding="utf-8") + "".join(
+    f"\n\n## Example: {p.stem}\n```python\n{p.read_text(encoding='utf-8')}```"
+    for p in sorted((_HERE / "examples").glob("*.py")))
+
+
+def extract_code(text: str) -> str:
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", text, re.S)
+    return (max(blocks, key=len) if blocks else text).strip() + "\n"
+
+
+def write(case: Case, checklist: dict, prev_code: str | None, feedback: str | None, timeout: float) -> str:
+    parts = [f"# Checklist\n{json.dumps(checklist)}\n\n# facts.json\n{json.dumps(case.facts)}\n\n"
+             f"# Design brief\n{case.description}"]
+    if prev_code:
+        parts.append(f"# Previous script\n```python\n{prev_code}```\n\n# Feedback\n{feedback}\n\n"
+                     "Return the full corrected script.")
+    return extract_code(llm.chat(SYSTEM, parts, timeout=timeout))

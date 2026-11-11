@@ -30,6 +30,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 # your handed-over <team>.env replace these.
 # ENV OPENAI_BASE_URL=http://<your Brev instance>:8000/v1 \
 #     OPENAI_API_KEY=<your vLLM --api-key> \
-#     OPENAI_MODEL=<model>
+#     OPENAI_MODEL=<model> \
+#     TIME_BUDGET_S=3600
 
 CMD ["python", "scripts/main.py"]
