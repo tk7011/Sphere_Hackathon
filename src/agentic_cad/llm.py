@@ -27,7 +27,7 @@ def image(src: Path | Image.Image, max_px: int = config.IMAGE_PX) -> dict:
             "image_url": {"url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}}
 
 
-def chat(system: str, parts: list, *, timeout: float, temperature: float = 0.2) -> str:
+def chat(system: str, parts: list, *, timeout: float, temperature: float = 0.2, thinking: bool = False) -> str:
     """`parts` is a list of strings and image() parts, sent as one user message."""
     global _client
     # no SDK retry: a timed-out call retried would overrun the part deadline
@@ -37,10 +37,14 @@ def chat(system: str, parts: list, *, timeout: float, temperature: float = 0.2) 
         model=config.OPENAI_MODEL, temperature=temperature, timeout=max(1.0, min(timeout, config.LLM_TIMEOUT_S)),
         max_tokens=config.MAX_TOKENS,
         # Qwen3-style thinking writes thousands of tokens before the answer; vLLM ignores the flag for other models
-        extra_body={"chat_template_kwargs": {"enable_thinking": config.THINKING}},
+        extra_body={"chat_template_kwargs": {"enable_thinking": thinking}},
         messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
     )
-    return re.sub(r"<think>.*?</think>", "", reply.choices[0].message.content or "", flags=re.S).strip()
+    choice = reply.choices[0]
+    text = re.sub(r"<think>.*?</think>", "", choice.message.content or "", flags=re.S).strip()
+    if not text:  # typically thinking used up MAX_TOKENS before the answer started
+        raise ValueError(f"empty reply (finish_reason={choice.finish_reason})")
+    return text
 
 
 def _parse(text: str) -> dict:

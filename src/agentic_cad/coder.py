@@ -3,7 +3,7 @@ import json
 import re
 from pathlib import Path
 
-from . import llm
+from . import config, llm
 from .io import Case
 
 _HERE = Path(__file__).parent
@@ -23,4 +23,4 @@ def write(case: Case, checklist: dict, prev_code: str | None, feedback: str | No
     if prev_code:
         parts.append(f"# Previous script\n```python\n{prev_code}```\n\n# Feedback\n{feedback}\n\n"
                      "Return the full corrected script.")
-    return extract_code(llm.chat(SYSTEM, parts, timeout=timeout))
+    return extract_code(llm.chat(SYSTEM, parts, timeout=timeout, thinking=config.THINKING))

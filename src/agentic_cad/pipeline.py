@@ -101,7 +101,11 @@ class Part:
 
         if left() < config.MIN_STEP_S:
             return self.log("time guard", note="no time left for this part")
-        checklist = planner.plan(self.case, left())
+        try:
+            checklist = planner.plan(self.case, left())
+        except Exception as exc:  # the coder still gets brief, facts and views
+            self.log("error", note=f"planner: {type(exc).__name__}: {exc}")
+            checklist = {"targets": self.case.targets}
         self.log("planner", checklist=checklist)
         code = feedback = None
         for b in range(config.MAX_EYES_ROUNDS + 1):
@@ -128,7 +132,11 @@ class Part:
             panels = {v: render.panel(p, *shots[v]) for v, p in self.case.views.items() if v in shots}
             for view, img in panels.items():
                 img.save(self.dir / f"{tag}_{view}.png")
-            verdict = eyes.inspect(checklist, panels, ious, scores, left())  # loop B: visual issues
+            try:
+                verdict = eyes.inspect(checklist, panels, ious, scores, left())  # loop B: visual issues
+            except Exception as exc:  # no visual feedback this round; the validator's still counts
+                self.log("error", note=f"eyes: {type(exc).__name__}: {exc}")
+                verdict = {"ok": False, "issues": []}
             looks_ok = eyes.is_ok(verdict)
             self.log("eyes", tag=tag, ok=looks_ok, verdict=verdict)
             if looks_ok and rep.ok:

@@ -21,7 +21,7 @@ def one_case(tmp_path, monkeypatch):
 def fake_vlm(monkeypatch, coder_replies, eyes_replies):
     calls = []
 
-    def chat(system, parts, *, timeout, temperature=0.2):
+    def chat(system, parts, *, timeout, temperature=0.2, thinking=False):
         stage = "planner" if "CAD planner" in system else "coder" if "CadQuery code" in system else "eyes"
         calls.append((stage, parts))
         if stage == "planner":
@@ -95,7 +95,7 @@ def test_parts_run_side_by_side(one_case, monkeypatch):
     both_planning = threading.Barrier(2, timeout=60)  # breaks unless both parts plan at the same time
     good = BUSHING_SCRIPT.replace("OUTER", "127.0")
 
-    def chat(system, parts, *, timeout, temperature=0.2):
+    def chat(system, parts, *, timeout, temperature=0.2, thinking=False):
         if "CAD planner" in system:
             both_planning.wait()
             return '{"features": []}'
@@ -105,6 +105,22 @@ def test_parts_run_side_by_side(one_case, monkeypatch):
     monkeypatch.setattr(llm, "available", lambda: True)
     rows = pipeline.run_all(*one_case)
     assert [r["best"] for r in rows] == ["b0a0", "b0a0"], rows
+
+
+def test_planner_and_eyes_without_json_do_not_end_the_part(one_case, monkeypatch):
+    good = BUSHING_SCRIPT.replace("OUTER", "127.0")
+
+    def chat(system, parts, *, timeout, temperature=0.2, thinking=False):
+        if "CadQuery code" in system:
+            return "```python\n" + good + "```"
+        return "Let me think about the views first..."  # planner, eyes and the repair retry: no JSON
+
+    monkeypatch.setattr(llm, "chat", chat)
+    monkeypatch.setattr(llm, "available", lambda: True)
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "b0a0", rows
+    notes = [e["note"] for e in log(config.WORK_DIR) if e["stage"] == "error"]
+    assert [n.split(":")[0] for n in notes] == ["planner", "eyes"], notes
 
 
 def test_llm_failure_keeps_the_fallback(one_case, monkeypatch):

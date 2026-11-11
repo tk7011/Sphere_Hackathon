@@ -11,7 +11,7 @@ MAX_EYES_ROUNDS = int(os.environ.get("MAX_EYES_ROUNDS", 2))  # loop B: visual is
 SCRIPT_TIMEOUT_S = 60  # one generated CadQuery script
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", 240))  # one LLM call; raise it with THINKING=1
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", 8192))  # reply length cap per call
-THINKING = os.environ.get("THINKING", "0") == "1"  # model reasoning mode; slow, off by default
+THINKING = os.environ.get("THINKING", "0") == "1"  # model reasoning for the coder only; slow, off by default
 MIN_STEP_S = 20  # do not start another LLM round with less time left for the part
 IMAGE_PX = 768  # longest side of images sent to the VLM
 WORK_DIR = Path(tempfile.gettempdir()) / "sphere"  # candidates and logs; only final .stp go to the output dir
