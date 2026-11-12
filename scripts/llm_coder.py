@@ -107,6 +107,14 @@ Code rules:
   every through-hole first; small blends last. A valid simplified part beats a broken detailed one.
 - Watch CadQuery plane normals: "XY" normal +Z, "YZ" normal +X, "XZ" normal -Y (extrude on XZ goes -Y).
 
+Through-holes (genus) are pass/fail and worth 20 %: facts.json `through_holes_genus` and the brief's
+"N through-passages" give the exact count of passages a string could go through.
+- Only holes the brief calls "through" may break out; size their cutters longer than the part.
+- Blind holes, pockets, recesses and counterbores stop at their stated depth: never let a cutter reach
+  the opposite face or another cavity.
+- Two holes or cavities that meet inside the part change the count; check where cutters intersect.
+- Before replying, count the through-passages your script creates and make the total match.
+
 NEVER optimise toward the scalar targets. facts.json volume and surface area are CHECKS, not targets:
 - never put the target volume/area numbers in your code, never compute Volume()/Area() to steer a
   dimension, and never search/tune a parameter (loops, bisection) until a total matches;
