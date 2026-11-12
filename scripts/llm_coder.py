@@ -1,0 +1,286 @@
+"""LLM coder: a vision LLM writes CadQuery from the brief, the 8 views and facts.json.
+
+Every attempt runs in a sandboxed subprocess (cad_runner.py), is scored with the team's strict proxy
+(eval_tool + run_checks.harshest_score), and the numbers plus a silhouette-overlay image go back to
+the model for repair. The best-scoring attempt is kept.
+
+LLM endpoint (README rules): OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL.
+Works with any OpenAI-compatible vision endpoint: vLLM on Brev, or Claude via
+OPENAI_BASE_URL=https://api.anthropic.com/v1/ for development.
+
+    python llm_coder.py <inputs_dir> <outputs_dir> [test_case_N ...]
+"""
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from PIL import Image
+
+HERE = Path(__file__).resolve().parent
+RUNNER = HERE / "cad_runner.py"
+
+MODEL = os.environ.get("OPENAI_MODEL", "")
+MAX_ITERS = int(os.environ.get("LLM_MAX_ITERS", "5"))
+EXEC_TIMEOUT_S = int(os.environ.get("LLM_EXEC_TIMEOUT_S", "90"))
+LLM_TIMEOUT_S = int(os.environ.get("LLM_TIMEOUT_S", "240"))
+MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "12000"))
+# Only sent when set: some models (e.g. newer Claude) reject `temperature`; vLLM accepts it.
+TEMPERATURE = float(os.environ["LLM_TEMPERATURE"]) if os.environ.get("LLM_TEMPERATURE") else None
+IMG_PX = int(os.environ.get("LLM_IMG_PX", "768"))
+GOOD_ENOUGH = float(os.environ.get("LLM_GOOD_ENOUGH", "0.97"))
+
+VIEW_CAMERAS = {
+    "view_0_front": "looking along +Y: X to the right, Z up",
+    "view_1_back": "looking along -Y: X to the left, Z up",
+    "view_2_left": "looking along +X: Y to the left, Z up",
+    "view_3_right": "looking along -X: Y to the right, Z up",
+    "view_4_top": "looking along -Z: X to the right, Y up",
+    "view_5_bottom": "looking along +Z: X to the right, Y down",
+    "view_6_iso_front_right_top": "isometric from +X, -Y, +Z",
+    "view_7_iso_back_left_bottom": "isometric from -X, +Y, -Z",
+}
+
+SYSTEM = """You are an expert mechanical CAD engineer. You write CadQuery 2.x Python that builds ONE solid.
+
+Coordinate frame (must match the views):
+- Build the part in its own X/Y/Z frame with the bounding-box minimum corner at the origin, so every
+  position in the brief and facts.json (mm from the min corner) can be used directly.
+- Units are millimetres. Handedness matters: never mirror the part.
+
+Sources, in order of trust:
+1. facts.json: measured truth (bbox, volume, area, through-hole genus, every cylinder's diameter,
+   axis, length and centre). Use these numbers exactly.
+2. description.md: the design brief with exact feature dimensions.
+3. The 8 orthographic views: topology, which side features are on, profiles not covered by numbers.
+
+How you are scored: volume IoU with the hidden target, surface/contour match, bbox and feature
+dimensions, and the exact number of through-holes (genus). So: get the main body volume right first,
+then every hole (through vs blind matters for genus), then fillets/chamfers.
+
+Code rules:
+- `import cadquery as cq` (plus math/numpy if needed). No file I/O, no prints needed.
+- Define every dimension as a named variable at the top.
+- Assign the final solid to `result` (a cq.Workplane or cq.Shape).
+- Robustness: build with boxes, sketches/polylines + extrude/revolve, boolean union/cut, and
+  explicit cylinders (cq.Solid.makeCylinder(r, h, cq.Vector(base), cq.Vector(dir))) for holes on
+  odd axes. Make cutters slightly longer than needed so cuts go fully through.
+- Apply fillets/chamfers LAST, each in its own try/except, and keep a fillet only if the result is
+  still valid (`if not new.val().isValid(): revert`). An invalid or multi-solid result scores 0.
+- For very complex parts (hundreds of faces, freeform surfaces), model the main masses, bores and
+  every through-hole first; small blends last. A valid simplified part beats a broken detailed one.
+- Watch CadQuery plane normals: "XY" normal +Z, "YZ" normal +X, "XZ" normal -Y (extrude on XZ goes -Y).
+
+Reply format: a short plan (features with dimensions, max ~15 lines), then exactly ONE ```python
+block containing the complete script. On repair turns, say what was wrong, then the full fixed script."""
+
+
+def _img_url(path, max_px=IMG_PX):
+    im = Image.open(path).convert("RGB")
+    im.thumbnail((max_px, max_px))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def _img(path, max_px=IMG_PX):
+    return {"type": "image_url", "image_url": {"url": _img_url(path, max_px)}}
+
+
+def first_message(case_dir):
+    case_dir = Path(case_dir)
+    parts = [{"type": "text", "text": "Build this part.\n\n# description.md\n"
+              + (case_dir / "description.md").read_text()
+              + "\n\n# facts.json\n" + (case_dir / "facts.json").read_text()
+              + "\n\n# Views (orthographic, part frame)"}]
+    for p in sorted((case_dir / "images").glob("view_*.png")):
+        parts.append({"type": "text", "text": f"{p.stem}: {VIEW_CAMERAS.get(p.stem, '')}"})
+        parts.append(_img(p))
+    ctx = case_dir / "context.png"
+    if ctx.is_file():
+        parts.append({"type": "text", "text": "context.png: the part highlighted in orange inside its "
+                      "assembly (for understanding its function only)."})
+        parts.append(_img(ctx, 512))
+    return {"role": "user", "content": parts}
+
+
+def extract_code(text):
+    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text or "", re.S)
+    return blocks[-1] if blocks else None
+
+
+def run_sandbox(args, timeout):
+    try:
+        args = [a if a in ("exec", "score") else str(Path(a).resolve()) for a in map(str, args)]
+        p = subprocess.run([sys.executable, str(RUNNER), *args], capture_output=True,
+                           text=True, timeout=timeout, cwd=str(HERE))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "score": 0.0, "error": f"Timed out after {timeout} s (infinite loop or "
+                "too-heavy boolean/fillet?). Simplify the construction."}
+    for line in reversed(p.stdout.strip().splitlines()):
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                break
+    return {"ok": False, "score": 0.0, "error": f"Worker crashed (exit {p.returncode}):\n{p.stderr[-2000:]}"}
+
+
+def score_step(step_path, case_dir, timeout=120):
+    """Score an existing STEP with the same proxy the LLM loop uses (in a subprocess)."""
+    with tempfile.TemporaryDirectory() as td:
+        res = run_sandbox(["score", step_path, case_dir, Path(td) / "o.png"], timeout)
+    return res.get("score", 0.0) if res.get("ok") else 0.0
+
+
+def solve_case(case_dir, work_dir, deadline, client=None, log=print):
+    """Run the generate/execute/score/repair loop. Returns (best_score, best_step_path or None)."""
+    from openai import OpenAI
+    case_dir, work_dir = Path(case_dir).resolve(), Path(work_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    client = client or OpenAI(timeout=LLM_TIMEOUT_S, max_retries=2)
+    name = case_dir.name
+    messages = [{"role": "system", "content": SYSTEM}, first_message(case_dir)]
+    best = (0.0, None)
+
+    for it in range(1, MAX_ITERS + 1):
+        if time.time() > deadline - 30:
+            log(f"{name}: deadline reached before iteration {it}")
+            break
+        t0 = time.time()
+        try:
+            text = _chat(client, messages, deadline)
+        except Exception as e:  # noqa: BLE001
+            log(f"{name}: LLM call failed on iteration {it}: {type(e).__name__}: {e}")
+            break
+        messages.append({"role": "assistant", "content": text})
+        code = extract_code(text)
+        if code is None:
+            messages.append({"role": "user", "content": "No ```python block found. Reply with the full "
+                             "script in exactly one ```python block."})
+            continue
+
+        code_path = work_dir / f"iter{it}.py"
+        step_path = work_dir / f"iter{it}.stp"
+        png_path = work_dir / f"iter{it}_overlay.png"
+        code_path.write_text(code)
+        exec_budget = max(10, min(EXEC_TIMEOUT_S, deadline - time.time() - 10))
+        res = run_sandbox(["exec", code_path, case_dir, step_path, png_path], exec_budget)
+
+        if not res.get("ok"):
+            log(f"{name}: iter {it} failed ({time.time() - t0:.0f} s): {res['error'].splitlines()[0][:160]}")
+            messages.append({"role": "user", "content": "The script failed:\n```\n" + res["error"]
+                             + "\n```\nFix it and return the complete script."})
+            continue
+
+        score = float(res["score"])
+        log(f"{name}: iter {it} score {score:.3f} ({time.time() - t0:.0f} s)")
+        regressed = best[1] is not None and score < best[0] - 0.01
+        if score > best[0]:
+            best = (score, step_path)
+            shutil.copy(code_path, work_dir / "best.py")
+        if score >= GOOD_ENOUGH:
+            break
+        revert = ""
+        if regressed:
+            revert = (f"\n\nWARNING: this attempt scored {score:.3f}, WORSE than your best {best[0]:.3f}. "
+                      "Discard this attempt's changes. Start again from your best script below and make "
+                      "one careful, targeted improvement:\n```python\n"
+                      + (work_dir / "best.py").read_text() + "\n```")
+        fb = [{"type": "text", "text":
+               "Your script ran. Comparison with the target (facts.json + views):\n" + res["feedback"]
+               + f"\nBest score so far: {best[0]:.3f}."
+               "\n\nThe image shows the 6 axis-view silhouettes overlaid: GREY = both, RED = target "
+               "material you are missing, BLUE = material you have that the target does not. "
+               "Fix the largest discrepancies first (volume, missing/extra regions, through-holes). "
+               "Return the complete corrected script." + revert}]
+        if png_path.is_file():
+            fb.append(_img(png_path, 1024))
+        messages.append({"role": "user", "content": fb})
+        _trim_images(messages)
+
+    return best
+
+
+_DROPPED_PARAMS = set()  # parameters the endpoint rejected once; never sent again
+
+
+def _chat(client, messages, deadline):
+    """One chat completion; retries without any sampling parameter the model rejects."""
+    while True:
+        kw = {"model": MODEL, "messages": messages, "max_tokens": MAX_TOKENS,
+              "timeout": max(10, min(LLM_TIMEOUT_S, deadline - time.time() - 20))}
+        if TEMPERATURE is not None:
+            kw["temperature"] = TEMPERATURE
+        for p in _DROPPED_PARAMS:
+            kw.pop(p, None)
+        try:
+            resp = client.chat.completions.create(**kw)
+            return resp.choices[0].message.content or ""
+        except Exception as e:  # noqa: BLE001
+            msg = str(e).lower()
+            bad = [p for p in ("temperature", "max_tokens") if p in kw and p in msg
+                   and ("deprecated" in msg or "unsupported" in msg or "not supported" in msg)]
+            if not bad:
+                raise
+            _DROPPED_PARAMS.update(bad)
+
+
+def _trim_images(messages, keep_last=1):
+    """Keep the original views and only the latest overlay image, to bound the context size."""
+    overlay_idx = [i for i, m in enumerate(messages[2:], start=2)
+                   if m["role"] == "user" and isinstance(m["content"], list)
+                   and any(c.get("type") == "image_url" for c in m["content"])]
+    for i in overlay_idx[:-keep_last]:
+        messages[i]["content"] = [c for c in messages[i]["content"] if c.get("type") != "image_url"]
+
+
+def run_all(case_dirs, work_root, deadline, log=print):
+    """Solve cases in parallel threads (LLM calls are I/O bound; CAD runs in subprocesses)."""
+    work_root = Path(work_root)
+    results = {}
+    if not MODEL:
+        log("OPENAI_MODEL not set: skipping the LLM coder")
+        return results
+    workers = int(os.environ.get("LLM_PARALLEL", str(max(1, len(case_dirs)))))
+    pool = ThreadPoolExecutor(max_workers=workers)
+    futs = {Path(c).name: pool.submit(solve_case, c, work_root / Path(c).name, deadline, None, log)
+            for c in case_dirs}
+    try:  # poll so Ctrl+C reaches the main thread (it is swallowed while blocked on Windows)
+        while not all(f.done() for f in futs.values()):
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        log("Interrupted: stopping now")
+        os._exit(130)
+    pool.shutdown(wait=False)
+    for name, f in futs.items():
+        try:
+            results[name] = f.result()
+        except Exception as e:  # noqa: BLE001
+            log(f"{name}: LLM coder crashed: {type(e).__name__}: {e}")
+            results[name] = (0.0, None)
+    return results
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        raise SystemExit("usage: python llm_coder.py <inputs_dir> <outputs_dir> [test_case_N ...]")
+    inputs, outputs = Path(sys.argv[1]), Path(sys.argv[2])
+    only = set(sys.argv[3:])
+    cases = sorted((p for p in inputs.glob("test_case_*") if (p / "description.md").is_file()
+                    and (not only or p.name in only)),
+                   key=lambda p: int(p.name.removeprefix("test_case_")))
+    outputs.mkdir(parents=True, exist_ok=True)
+    res = run_all(cases, outputs / "_llm_work", time.time() + 18 * 60)
+    for name, (score, step) in sorted(res.items()):
+        if step:
+            shutil.copy(step, outputs / f"{name}.stp")
+        print(f"{name}: {score:.3f} {'-> ' + str(step) if step else '(no valid build)'}")

@@ -31,5 +31,9 @@ ENV PATH="/app/.venv/bin:$PATH"
 # ENV OPENAI_BASE_URL=http://<your Brev instance>:8000/v1 \
 #     OPENAI_API_KEY=<your vLLM --api-key> \
 #     OPENAI_MODEL=<model>
+# The API key is NOT in the image: it comes from the handed-over <team>.env.
+ENV OPENAI_BASE_URL=https://api.anthropic.com/v1/ \
+    OPENAI_MODEL=claude-opus-5-5 \
+    LLM_MAX_ITERS=5
 
 CMD ["python", "scripts/main.py"]

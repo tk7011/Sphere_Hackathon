@@ -77,6 +77,13 @@ def mesh_of(shape, tol=0.2):
         m.merge_vertices()
         if m.is_watertight:
             return m
+        # A single zero-area sliver triangle from the mesher can break watertightness of an
+        # otherwise valid solid (seen on complex LLM parts): drop degenerate faces and re-merge.
+        m.update_faces(m.nondegenerate_faces())
+        m.remove_unreferenced_vertices()
+        m.merge_vertices(digits_vertex=4)
+        if m.is_watertight:
+            return m
     return m
 
 

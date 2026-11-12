@@ -63,6 +63,19 @@ def main(args):
     for case in cases:
         export_step(fallback_box(case), args.output_dir / f"{case.name}.stp")
 
+    # LLM coder in the background (I/O bound; its CAD work runs in subprocesses).
+    import shutil
+    import tempfile
+    import threading
+    import llm_coder
+    llm_results = {}
+    llm_work = Path(tempfile.mkdtemp(prefix="llm_work_"))
+    llm_thread = threading.Thread(
+        target=lambda: llm_results.update(
+            llm_coder.run_all([c.path for c in cases], llm_work, start + TIME_BUDGET_S - 150)),
+        daemon=True)
+    llm_thread.start()
+
     for case in cases:
         if time.time() - start > TIME_BUDGET_S:
             print(f"time budget reached, keeping the fallback for {case.name}")
@@ -74,6 +87,22 @@ def main(args):
             print(f"{case.name}: {how} in {time.time() - t0:.1f} s")
         except Exception as e:
             print(f"{case.name}: lazy coder failed ({e.__class__.__name__}: {e}), keeping the fallback box")
+
+    # Wait for the LLM coder, then keep whichever build scores higher on the proxy.
+    llm_thread.join(timeout=max(1, start + TIME_BUDGET_S - 120 - time.time()))
+    for case in cases:
+        llm_score, llm_step = llm_results.get(case.name, (0.0, None))
+        if not llm_step:
+            continue
+        out = args.output_dir / f"{case.name}.stp"
+        try:
+            current = llm_coder.score_step(out, case.path, timeout=60)
+        except Exception:
+            current = 0.0
+        pick = "llm" if llm_score > current else "lazy"
+        if pick == "llm":
+            shutil.copy(llm_step, out)
+        print(f"{case.name}: llm {llm_score:.3f} vs lazy/fallback {current:.3f} -> {pick}")
 
     print(f"Pipeline generated all CAD designs in {time.time() - start:.0f} s")
 
