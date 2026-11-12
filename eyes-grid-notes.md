@@ -37,8 +37,17 @@ Known blind spots: the model is poor at measuring (a 30 -> 18 mm bore looked the
 - **Cell size.** The cell is a round number of mm, chosen so the part spans about 12 cells.
 - **Offset.** Lines are offset by half a cell, so features on a symmetry axis sit in a cell's centre and not on a line.
 
-## Switching (only if the comparison says so)
+## Switching
 
-Replace the `eyes.inspect(...)` call in `pipeline.py` (loop B) with
-`eyes_grid.inspect(self.case, shots, left(), cache=self.eyes_cache)` and use `eyes_grid.is_ok / as_feedback`.
-Create `self.eyes_cache = {}` in `Part.__init__` so the reference descriptions are reused between rounds.
+Both are wired into `pipeline.py`. An env var picks one; the old one stays the default:
+
+```bash
+EYES=panel python scripts/main.py ...   # default: eyes.py, one call with 8 panels
+EYES=grid  python scripts/main.py ...   # eyes_grid.py, per-view grid check
+```
+
+With `EYES=grid` each part keeps its reference descriptions in `Part.eyes_cache`, so only the first loop-B round
+pays for describing the inputs. The log line `eyes` has `checker`, the confirmed `issues`, `all_issues` (with
+unconfirmed ones), `calls` and `seconds`.
+
+Running the full pipeline once with each setting and comparing the score table is the real test.

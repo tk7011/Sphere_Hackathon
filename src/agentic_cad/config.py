@@ -8,6 +8,7 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "")
 TIME_BUDGET_S = float(os.environ.get("TIME_BUDGET_S", 3600))  # whole run, all parts (hard limit 1 h; pipeline keeps 5 % reserve)
 MAX_CODER_ROUNDS = int(os.environ.get("MAX_CODER_ROUNDS", 3))  # loop A: crash / params off
 MAX_EYES_ROUNDS = int(os.environ.get("MAX_EYES_ROUNDS", 2))  # loop B: visual issues
+EYES = os.environ.get("EYES", "panel")  # loop B checker: "panel" = eyes.py (one call, 8 panels), "grid" = eyes_grid.py
 CODER_MAX_CHAINS = int(os.environ.get("CODER_MAX_CHAINS", 6))  # attempts from scratch per part, while time is left
 STAGED = os.environ.get("STAGED", "0") == "1"  # coder builds hull, bores, cuts, edges in turn instead of loops A/B
 MAX_STAGE_ROUNDS = int(os.environ.get("MAX_STAGE_ROUNDS", 8))  # coder calls per part with STAGED=1

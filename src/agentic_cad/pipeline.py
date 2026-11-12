@@ -7,7 +7,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import coder, config, eyes, fallback, features, llm, planner, proxies, render, sandbox, select, validator
+from . import coder, config, eyes, eyes_grid, fallback, features, llm, planner, proxies, render, sandbox, select, validator
 from .io import Case, load_cases
 
 
@@ -61,6 +61,7 @@ class Part:
         self.dir = config.WORK_DIR / case.name
         self.dir.mkdir(parents=True, exist_ok=True)
         self.best, self.best_tag, self.scores = None, "fallback", {}
+        self.eyes_cache = {}  # EYES=grid: reference-view descriptions, reused across rounds of this part
         self.started = time.monotonic()
         self._fallback()
         self.seconds = time.monotonic() - self.started  # run_all adds the LLM stages
@@ -191,17 +192,22 @@ class Part:
             panels = {v: render.panel(p, *shots[v]) for v, p in self.case.views.items() if v in shots}
             for view, img in panels.items():
                 img.save(self.dir / f"{tag}_{view}.png")
-            try:
-                verdict = eyes.inspect(checklist, panels, ious, scores, left())  # loop B: visual issues
+            checker = eyes_grid if config.EYES == "grid" else eyes
+            try:  # loop B: visual issues
+                if checker is eyes_grid:
+                    verdict = eyes_grid.inspect(self.case, shots, left(), cache=self.eyes_cache)
+                else:
+                    verdict = eyes.inspect(checklist, panels, ious, scores, left())
             except Exception as exc:  # no visual feedback this round; the validator's still counts
                 self.log("error", note=f"eyes: {type(exc).__name__}: {exc}")
                 verdict = {"ok": False, "issues": []}
-            looks_ok = eyes.is_ok(verdict)
-            self.log("eyes", tag=tag, ok=looks_ok, verdict=verdict)
+            looks_ok = checker.is_ok(verdict)
+            self.log("eyes", tag=tag, ok=looks_ok, checker=config.EYES,
+                     verdict={k: verdict[k] for k in ("ok", "issues", "all_issues", "calls", "seconds") if k in verdict})
             if looks_ok and rep.ok:
                 return True
             feedback = "\n".join(([] if rep.ok else ["The validator measured the solid: " + rep.feedback])
-                                 + ([] if looks_ok else [eyes.as_feedback(verdict)]))
+                                 + ([] if looks_ok else [checker.as_feedback(verdict)]))
         return False
 
     def _staged(self, sheet: dict, checklist: dict, left) -> None:
