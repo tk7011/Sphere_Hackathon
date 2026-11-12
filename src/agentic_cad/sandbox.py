@@ -24,7 +24,9 @@ def run_script(code: str, workdir: Path, tag: str, timeout: float = config.SCRIP
 def _child(script: str, step: str) -> None:
     import cadquery as cq
 
-    scope = {"__name__": "__main__"}
+    from agentic_cad import helpers
+
+    scope = {"__name__": "__main__", "cyl": helpers.cyl, "cyl_ends": helpers.cyl_ends}
     exec(compile(Path(script).read_text(encoding="utf-8"), script, "exec"), scope)
     if "result" not in scope:
         sys.exit("the script must assign the final solid to a variable named `result`")

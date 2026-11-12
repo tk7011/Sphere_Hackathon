@@ -9,8 +9,7 @@ for d, length in steps:
     result = body if result is None else result.union(body)
     z += length
 
-cross_hole = cq.Workplane("YZ", origin=(0.0, 15.0, 70.0)).circle(3.0).extrude(30.0)  # "YZ" extrudes along +X
-result = result.cut(cross_hole)  # through: genus 1
+result = result.cut(cyl([15.0, 15.0, 70.0], "X", [0.0, 30.0], 6.0))  # H1: cross hole, through: genus 1
 
 try:
     result = result.faces(">Z").edges().chamfer(1.0)

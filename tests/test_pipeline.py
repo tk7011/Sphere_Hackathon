@@ -241,3 +241,27 @@ def test_case_without_facts_still_gets_a_box(tmp_path, monkeypatch):
     pipeline.run_all(tmp_path / "in", tmp_path / "out")
     solid, _ = validator.load_solid(tmp_path / "out" / "test_case_1.stp")
     assert round(solid.BoundingBox().zlen, 1) == 50.8
+
+
+@pytest.mark.parametrize("axis", "XYZ")
+def test_revolve_recipes_of_the_coder_prompt_build_in_the_part_frame(axis):
+    """A real run gave revolve() a point and a direction in part coordinates and got a fragment: coder.md spells the call out."""
+    import re
+
+    import cadquery as cq
+    line = next(text for text in coder.SYSTEM.splitlines() if f"about {axis}," in text and ".revolve(" in text)
+    recipe = re.search(r"`(cq\.Workplane[^`]*)`", line).group(1)
+    pts = [(0, 5), (0, 20), (10, 20), (10, 5)]  # (position along the axis, radius): a ring 10 long, d40, bore d10
+    box = eval(recipe, {"cq": cq, "pts": pts, "cx": 20.0, "cy": 20.0, "cz": 20.0}).val().BoundingBox()
+    assert (box.xmin, box.ymin, box.zmin) == pytest.approx((0, 0, 0), abs=1e-6)
+    assert (box.xlen, box.ylen, box.zlen) == pytest.approx([10 if a == axis else 40 for a in "XYZ"])
+
+
+def test_cyl_helpers_span_exactly():
+    from agentic_cad.helpers import cyl, cyl_ends
+    for axis, i in (("X", 0), ("Y", 1), ("Z", 2)):  # "Y" is the case where an "XZ" extrude would go to -Y
+        bb = cyl([10, 20, 30], axis, [2.0, 14.0], 6.0).val().BoundingBox()
+        assert ((bb.xmin, bb.ymin, bb.zmin)[i], (bb.xmax, bb.ymax, bb.zmax)[i]) == pytest.approx((2.0, 14.0))
+        assert bb.center.toTuple()[(i + 1) % 3] == pytest.approx([10, 20, 30][(i + 1) % 3])
+    slanted = cyl_ends([0, 0, 0], [10, 10, 0], 4.0).val()
+    assert slanted.Volume() == pytest.approx(3.14159265 * 4 * 200 ** 0.5, rel=1e-6)

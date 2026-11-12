@@ -7,7 +7,9 @@ from . import config, llm
 from .io import Case
 
 _HERE = Path(__file__).parent
-SYSTEM = (_HERE / "prompts" / "coder.md").read_text(encoding="utf-8") + "".join(
+SYSTEM = (_HERE / "prompts" / "coder.md").read_text(encoding="utf-8") + (
+    "\n\n## Predefined helpers (already defined in your script, do not redefine)\n```python\n"
+    + (_HERE / "helpers.py").read_text(encoding="utf-8").split("\n", 2)[2].strip() + "\n```") + "".join(
     f"\n\n## Example: {p.stem}\n```python\n{p.read_text(encoding='utf-8')}```"
     for p in sorted((_HERE / "examples").glob("*.py")))
 
