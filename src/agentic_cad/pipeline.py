@@ -158,6 +158,8 @@ class Part:
         def left() -> float:
             return deadline - time.monotonic()
 
+        llm.CASE_DIR.set(self.dir)  # model calls of this part are logged to <part dir>/agents.jsonl
+
         for folder in (self.model_dir, config.WORK_DIR / "model"):  # an earlier run's model output would mislead
             for stale in folder.glob(f"{self.case.name}.*") if folder.is_dir() else ():
                 stale.unlink(missing_ok=True)
