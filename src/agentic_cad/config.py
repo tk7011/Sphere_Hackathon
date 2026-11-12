@@ -19,5 +19,3 @@ CODER_IMAGES = os.environ.get("CODER_IMAGES", "1") == "1"  # the coder sees the 
 MIN_STEP_S = 20 # do not start another LLM round with less time left for the part
 IMAGE_PX = 768  # longest side of images sent to the VLM
 WORK_DIR = Path(tempfile.gettempdir()) / "sphere"  # candidates and logs; only final .stp go to the output dir
-# per part the model's best solid, its script and a picture, also when another solid is the output
-MODEL_OUT_DIR = Path(os.environ.get("MODEL_OUT_DIR") or WORK_DIR / "model").expanduser()
