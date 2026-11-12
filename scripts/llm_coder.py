@@ -89,6 +89,15 @@ Code rules:
   every through-hole first; small blends last. A valid simplified part beats a broken detailed one.
 - Watch CadQuery plane normals: "XY" normal +Z, "YZ" normal +X, "XZ" normal -Y (extrude on XZ goes -Y).
 
+NEVER optimise toward the scalar targets. facts.json volume and surface area are CHECKS, not targets:
+- never put the target volume/area numbers in your code, never compute Volume()/Area() to steer a
+  dimension, and never search/tune a parameter (loops, bisection) until a total matches;
+- never add material, hollows, internal cavities or shells the brief does not describe. A part the
+  brief calls solid stays solid inside, whatever the volume says.
+If volume or area is off, the cause is a wrong or missing FEATURE: find it in the brief and views and
+model it correctly. A part that matches the totals with misplaced material scores worse than an honest
+part, because the real score measures 3D overlap with the true part, not totals.
+
 Reply format: a short plan (features with dimensions, max ~15 lines), then exactly ONE ```python
 block containing the complete script. On repair turns, say what was wrong, then the full fixed script."""
 
@@ -120,6 +129,26 @@ def first_message(case_dir):
                       "assembly (for understanding its function only)."})
         parts.append(_img(ctx, 512))
     return {"role": "user", "content": parts}
+
+
+def _targets_scalars(code, case_dir):
+    """Name the facts.json totals (volume, area) whose value appears in the code, else ''."""
+    try:
+        facts = json.loads((Path(case_dir) / "facts.json").read_text())
+    except Exception:  # noqa: BLE001
+        return ""
+    found = []
+    if re.search(r"volume_mm3|surface_area_mm2", code):
+        found.append("facts.json totals")
+    for key, label in (("volume_mm3", "volume"), ("surface_area_mm2", "surface area")):
+        v = facts.get(key)
+        if not v or v < 1000:  # tiny values could collide with real dimensions
+            continue
+        ints = re.findall(r"\d+(?:\.\d+)?", code.replace("_", ""))
+        if any(abs(float(n) - v) <= max(1.0, 0.002 * v) or abs(float(n) * 1000 - v) <= 0.002 * v
+               for n in ints if float(n) > 50):
+            found.append(f"{label} ({v:g})")
+    return " and ".join(found)
 
 
 HULL_INTRO = """STARTING POINT FOR THIS ATTEMPT: a solid named `hull` (cq.Solid) is ALREADY DEFINED in your
@@ -225,6 +254,17 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
         if code is None:
             messages.append({"role": "user", "content": "No ```python block found. Reply with the full "
                              "script in exactly one ```python block."})
+            continue
+
+        gaming = _targets_scalars(code, case_dir)
+        if gaming:
+            log(f"{name}: iter {it} rejected (tunes toward {gaming})")
+            messages.append({"role": "user", "content":
+                f"REJECTED without running: your script uses the target {gaming} from facts.json to "
+                "steer the geometry. That is not allowed: totals are checks, not targets, and the real "
+                "score measures 3D overlap with the true part, so misplaced material is penalised. "
+                "Remove every use of the target number(s) and any tuning loop; build each feature from "
+                "the brief and views. Return the complete script."})
             continue
 
         code_path = work_dir / f"iter{it}.py"
