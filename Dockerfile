@@ -33,7 +33,10 @@ ENV PATH="/app/.venv/bin:$PATH"
 #     OPENAI_MODEL=<model>
 # The API key is NOT in the image: it comes from the handed-over <team>.env.
 ENV OPENAI_BASE_URL=https://api.anthropic.com/v1/ \
-    OPENAI_MODEL=claude-opus-5-5 \
+    OPENAI_MODEL=claude-sonnet-5-5 \
+    LLM_ESCALATE_MODEL=claude-opus-5-5 \
+    LLM_ESCALATE_MAX=1 \
+    LLM_CHAINS=scratch,hull \
     LLM_MAX_ITERS=5
 
 CMD ["python", "scripts/main.py"]

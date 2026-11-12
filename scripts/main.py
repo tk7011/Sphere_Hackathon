@@ -71,8 +71,8 @@ def main(args):
     llm_results = {}
     llm_work = Path(tempfile.mkdtemp(prefix="llm_work_"))
     llm_thread = threading.Thread(
-        target=lambda: llm_results.update(
-            llm_coder.run_all([c.path for c in cases], llm_work, start + TIME_BUDGET_S - 150)),
+        target=lambda: llm_coder.run_all([c.path for c in cases], llm_work,
+                                         start + TIME_BUDGET_S - 150, results=llm_results),
         daemon=True)
     llm_thread.start()
 

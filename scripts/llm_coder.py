@@ -28,7 +28,13 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 RUNNER = HERE / "cad_runner.py"
 
-MODEL = os.environ.get("OPENAI_MODEL", "")
+MODEL = os.environ.get("OPENAI_MODEL", "")  # default (cheap) model, used for every call
+# Last-resort escalation to a stronger (pricier) model: used only when a chain is stuck, i.e. its
+# latest attempt did not improve and its best score is still below LLM_ESCALATE_BELOW.
+# At most LLM_ESCALATE_MAX such calls per chain. Leave LLM_ESCALATE_MODEL empty to disable.
+ESCALATE_MODEL = os.environ.get("LLM_ESCALATE_MODEL", "")
+ESCALATE_BELOW = float(os.environ.get("LLM_ESCALATE_BELOW", "0.9"))
+ESCALATE_MAX = int(os.environ.get("LLM_ESCALATE_MAX", "1"))
 MAX_ITERS = int(os.environ.get("LLM_MAX_ITERS", "5"))
 EXEC_TIMEOUT_S = int(os.environ.get("LLM_EXEC_TIMEOUT_S", "90"))
 LLM_TIMEOUT_S = int(os.environ.get("LLM_TIMEOUT_S", "240"))
@@ -37,6 +43,10 @@ MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "12000"))
 TEMPERATURE = float(os.environ["LLM_TEMPERATURE"]) if os.environ.get("LLM_TEMPERATURE") else None
 IMG_PX = int(os.environ.get("LLM_IMG_PX", "768"))
 GOOD_ENOUGH = float(os.environ.get("LLM_GOOD_ENOUGH", "0.97"))
+# Independent chains per case, run in parallel; the best result per case wins.
+#   scratch: the model builds the part from nothing
+#   hull:    the model starts from the lazy coder's visual hull (predefined as `hull`)
+CHAINS = [c.strip() for c in os.environ.get("LLM_CHAINS", "scratch,hull").split(",") if c.strip()]
 
 VIEW_CAMERAS = {
     "view_0_front": "looking along +Y: X to the right, Z up",
@@ -112,6 +122,20 @@ def first_message(case_dir):
     return {"role": "user", "content": parts}
 
 
+HULL_INTRO = """STARTING POINT FOR THIS ATTEMPT: a solid named `hull` (cq.Solid) is ALREADY DEFINED in your
+script's namespace, in the part frame (bbox min corner at the origin). Do not import or redefine it.
+It is the visual hull: the front, top and right silhouettes extruded through the part and intersected
+(plus holes from facts.json where unambiguous). Its outer outline is accurate to a pixel, but it is
+SOLID wherever those three silhouettes cannot see a cavity: pockets, recesses, bores, undercuts,
+slots, the inside of shells, and anything only visible from other views.
+Start from it, e.g. `body = cq.Workplane().add(hull)`, then cut the missing cavities/bores/holes and add
+or trim material so it matches the brief, facts.json and all 8 views. Its faces are faceted polygons
+traced from pixels: never fillet or chamfer the hull's own edges (only edges of features you add).
+If you judge the hull a bad start for this part, you may build from scratch instead; say why.
+Current score and comparison of the hull alone:
+"""
+
+
 def extract_code(text):
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text or "", re.S)
     return blocks[-1] if blocks else None
@@ -119,7 +143,7 @@ def extract_code(text):
 
 def run_sandbox(args, timeout):
     try:
-        args = [a if a in ("exec", "score") else str(Path(a).resolve()) for a in map(str, args)]
+        args = [a if a in ("exec", "score", "hull") else str(Path(a).resolve()) for a in map(str, args)]
         p = subprocess.run([sys.executable, str(RUNNER), *args], capture_output=True,
                            text=True, timeout=timeout, cwd=str(HERE))
     except subprocess.TimeoutExpired:
@@ -138,29 +162,64 @@ def score_step(step_path, case_dir, timeout=120):
     """Score an existing STEP with the same proxy the LLM loop uses (in a subprocess)."""
     with tempfile.TemporaryDirectory() as td:
         res = run_sandbox(["score", step_path, case_dir, Path(td) / "o.png"], timeout)
-    return res.get("score", 0.0) if res.get("ok") else 0.0
+    return res.get("rank", res.get("score", 0.0)) if res.get("ok") else 0.0
 
 
-def solve_case(case_dir, work_dir, deadline, client=None, log=print):
-    """Run the generate/execute/score/repair loop. Returns (best_score, best_step_path or None)."""
+def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scratch"):
+    """Run the generate/execute/score/repair loop for one chain.
+    Returns (best_score, best_step_path or None)."""
     from openai import OpenAI
     case_dir, work_dir = Path(case_dir).resolve(), Path(work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    client = client or OpenAI(timeout=LLM_TIMEOUT_S, max_retries=2)
-    name = case_dir.name
+    client = client or OpenAI(timeout=LLM_TIMEOUT_S, max_retries=4)
+    name = f"{case_dir.name}[{chain}]"
     messages = [{"role": "system", "content": SYSTEM}, first_message(case_dir)]
     best = (0.0, None)
+    seed = []  # extra sandbox arg: the hull STEP, for the hull chain
 
+    if chain == "hull":
+        hull_step, hull_png = work_dir / "hull.stp", work_dir / "hull_overlay.png"
+        res = run_sandbox(["hull", case_dir, hull_step, hull_png], 180)
+        if res.get("ok"):
+            seed = [hull_step]
+            best = (float(res.get("rank", res["score"])), hull_step)  # the hull itself is a candidate
+            shutil.copy(hull_step, work_dir / "best_hull_seed.stp")
+            log(f"{name}: hull seed score {float(res['score']):.3f} (rank {best[0]:.3f})")
+            extra = [{"type": "text", "text": HULL_INTRO + res["feedback"]
+                      + "\n\nOverlay of the hull vs the target (GREY both, RED target-only = material "
+                      "the hull lacks, BLUE hull-only = material to remove):"}]
+            if hull_png.is_file():
+                extra.append(_img(hull_png, 1024))
+            messages[1]["content"] = messages[1]["content"] + extra
+        else:
+            log(f"{name}: no hull seed ({res.get('error', '?').splitlines()[0][:120]}); building from scratch")
+
+    escalations_left = ESCALATE_MAX if ESCALATE_MODEL and ESCALATE_MODEL != MODEL else 0
+    stuck = False  # set when an attempt fails or does not improve on the best
     for it in range(1, MAX_ITERS + 1):
         if time.time() > deadline - 30:
             log(f"{name}: deadline reached before iteration {it}")
             break
         t0 = time.time()
+        model = MODEL
+        if it > 1 and stuck and escalations_left > 0 and best[0] < ESCALATE_BELOW:
+            model = ESCALATE_MODEL
+            escalations_left -= 1
+            log(f"{name}: stuck at {best[0]:.3f}, escalating iteration {it} to {model}")
         try:
-            text = _chat(client, messages, deadline)
+            text = _chat(client, messages, deadline, model)
         except Exception as e:  # noqa: BLE001
-            log(f"{name}: LLM call failed on iteration {it}: {type(e).__name__}: {e}")
-            break
+            if model != MODEL:  # escalation failed (quota, model name...): fall back to the default
+                log(f"{name}: escalation call failed ({type(e).__name__}); retrying with {MODEL}")
+                try:
+                    text = _chat(client, messages, deadline, MODEL)
+                except Exception as e2:  # noqa: BLE001
+                    log(f"{name}: LLM call failed on iteration {it}: {type(e2).__name__}: {e2}")
+                    break
+            else:
+                log(f"{name}: LLM call failed on iteration {it}: {type(e).__name__}: {e}")
+                break
+        stuck = True  # cleared below only if this attempt improves on the best
         messages.append({"role": "assistant", "content": text})
         code = extract_code(text)
         if code is None:
@@ -173,7 +232,7 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print):
         png_path = work_dir / f"iter{it}_overlay.png"
         code_path.write_text(code)
         exec_budget = max(10, min(EXEC_TIMEOUT_S, deadline - time.time() - 10))
-        res = run_sandbox(["exec", code_path, case_dir, step_path, png_path], exec_budget)
+        res = run_sandbox(["exec", code_path, case_dir, step_path, png_path, *seed], exec_budget)
 
         if not res.get("ok"):
             log(f"{name}: iter {it} failed ({time.time() - t0:.0f} s): {res['error'].splitlines()[0][:160]}")
@@ -182,22 +241,25 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print):
             continue
 
         score = float(res["score"])
-        log(f"{name}: iter {it} score {score:.3f} ({time.time() - t0:.0f} s)")
-        regressed = best[1] is not None and score < best[0] - 0.01
-        if score > best[0]:
-            best = (score, step_path)
+        rank = float(res.get("rank", score))  # harshest + small smooth tie-breaker
+        log(f"{name}: iter {it} score {score:.3f} (rank {rank:.3f}, {time.time() - t0:.0f} s)")
+        regressed = (work_dir / "best.py").is_file() and rank < best[0] - 0.01
+        if rank > best[0] + 0.005:
+            stuck = False
+        if rank > best[0]:
+            best = (rank, step_path)
             shutil.copy(code_path, work_dir / "best.py")
         if score >= GOOD_ENOUGH:
             break
         revert = ""
         if regressed:
-            revert = (f"\n\nWARNING: this attempt scored {score:.3f}, WORSE than your best {best[0]:.3f}. "
+            revert = (f"\n\nWARNING: this attempt (rank {rank:.3f}) is WORSE than your best (rank {best[0]:.3f}). "
                       "Discard this attempt's changes. Start again from your best script below and make "
                       "one careful, targeted improvement:\n```python\n"
                       + (work_dir / "best.py").read_text() + "\n```")
         fb = [{"type": "text", "text":
                "Your script ran. Comparison with the target (facts.json + views):\n" + res["feedback"]
-               + f"\nBest score so far: {best[0]:.3f}."
+               + f"\nBest rank so far: {best[0]:.3f} (rank = proxy score + small bonus for being closer)."
                "\n\nThe image shows the 6 axis-view silhouettes overlaid: GREY = both, RED = target "
                "material you are missing, BLUE = material you have that the target does not. "
                "Fix the largest discrepancies first (volume, missing/extra regions, through-holes). "
@@ -213,10 +275,10 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print):
 _DROPPED_PARAMS = set()  # parameters the endpoint rejected once; never sent again
 
 
-def _chat(client, messages, deadline):
+def _chat(client, messages, deadline, model=None):
     """One chat completion; retries without any sampling parameter the model rejects."""
     while True:
-        kw = {"model": MODEL, "messages": messages, "max_tokens": MAX_TOKENS,
+        kw = {"model": model or MODEL, "messages": messages, "max_tokens": MAX_TOKENS,
               "timeout": max(10, min(LLM_TIMEOUT_S, deadline - time.time() - 20))}
         if TEMPERATURE is not None:
             kw["temperature"] = TEMPERATURE
@@ -243,30 +305,50 @@ def _trim_images(messages, keep_last=1):
         messages[i]["content"] = [c for c in messages[i]["content"] if c.get("type") != "image_url"]
 
 
-def run_all(case_dirs, work_root, deadline, log=print):
-    """Solve cases in parallel threads (LLM calls are I/O bound; CAD runs in subprocesses)."""
+def run_all(case_dirs, work_root, deadline, log=print, results=None):
+    """Run every (case, chain) in parallel threads (LLM calls are I/O bound; CAD runs in
+    subprocesses). `results` is filled as each chain finishes with the best (score, step) per
+    case, so a caller can use partial results if it must stop waiting."""
+    import threading
     work_root = Path(work_root)
-    results = {}
+    results = {} if results is None else results
     if not MODEL:
         log("OPENAI_MODEL not set: skipping the LLM coder")
         return results
-    workers = int(os.environ.get("LLM_PARALLEL", str(max(1, len(case_dirs)))))
+    jobs = [(Path(c), chain) for c in case_dirs for chain in CHAINS]
+    workers = int(os.environ.get("LLM_PARALLEL", str(max(1, len(jobs)))))
+    log(f"LLM coder: {len(case_dirs)} cases x chains {CHAINS} = {len(jobs)} jobs, "
+        f"{MAX_ITERS} iterations each, model {MODEL}"
+        + (f", escalating to {ESCALATE_MODEL} when stuck below {ESCALATE_BELOW} "
+           f"(max {ESCALATE_MAX}/chain)" if ESCALATE_MODEL and ESCALATE_MODEL != MODEL else ""))
+    lock = threading.Lock()
+
+    def on_done(name, chain):
+        def cb(f):
+            try:
+                score, step = f.result()
+            except Exception as e:  # noqa: BLE001
+                log(f"{name}[{chain}]: chain crashed: {type(e).__name__}: {e}")
+                return
+            log(f"{name}[{chain}]: finished, best {score:.3f}")
+            with lock:
+                if step and score > results.get(name, (0.0, None))[0]:
+                    results[name] = (score, step)
+        return cb
+
     pool = ThreadPoolExecutor(max_workers=workers)
-    futs = {Path(c).name: pool.submit(solve_case, c, work_root / Path(c).name, deadline, None, log)
-            for c in case_dirs}
+    futs = []
+    for case, chain in jobs:
+        f = pool.submit(solve_case, case, work_root / case.name / chain, deadline, None, log, chain)
+        f.add_done_callback(on_done(case.name, chain))
+        futs.append(f)
     try:  # poll so Ctrl+C reaches the main thread (it is swallowed while blocked on Windows)
-        while not all(f.done() for f in futs.values()):
+        while not all(f.done() for f in futs):
             time.sleep(0.5)
     except KeyboardInterrupt:
         log("Interrupted: stopping now")
         os._exit(130)
     pool.shutdown(wait=False)
-    for name, f in futs.items():
-        try:
-            results[name] = f.result()
-        except Exception as e:  # noqa: BLE001
-            log(f"{name}: LLM coder crashed: {type(e).__name__}: {e}")
-            results[name] = (0.0, None)
     return results
 
 
