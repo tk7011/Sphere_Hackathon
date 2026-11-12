@@ -47,6 +47,8 @@ fallback box -> feature sheet (code: facts.json + silhouettes) -> planner (VLM, 
 - Loop B: the eyes found visual issues -> back to the coder with "fix only these" (max `MAX_EYES_ROUNDS`).
 - `STAGED=1` replaces loops A and B with a staged build: hull, bores, cuts, edges, polish. Each stage starts from the
   best script so far and gets two tries (max `MAX_STAGE_ROUNDS` coder calls). Off by default; not yet run against a model.
+- The coder sees the 8 views as well as the checklist. `CODER_IMAGES=0` sends it text only, to compare; not yet
+  run against a model.
 - A valid `.stp` is on disk for every part from the first second (bounding box); it is only replaced by a
   candidate with a higher proxy score.
 

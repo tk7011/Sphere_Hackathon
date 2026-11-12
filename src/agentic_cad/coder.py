@@ -22,8 +22,13 @@ def extract_code(text: str) -> str:
 def write(case: Case, sheet: dict, checklist: dict, prev_code: str | None, feedback: str | None, timeout: float,
           stage: str | None = None) -> str:
     # facts.json reaches the coder as checklist["exact"], see planner.plan
-    parts = [f"# Checklist\n{json.dumps(checklist)}\n\n# Measured from the views\n{json.dumps(sheet['measured'])}\n\n"
-             f"# Design brief\n{case.description}"]
+    parts = []
+    if config.CODER_IMAGES and case.views:  # before the text: every retry for a part then starts with the same prefix
+        parts.append("# Views of the original part")
+        for name, path in case.views.items():
+            parts += [name, llm.image(path)]
+    parts.append(f"# Checklist\n{json.dumps(checklist)}\n\n# Measured from the views\n{json.dumps(sheet['measured'])}\n\n"
+                 f"# Design brief\n{case.description}")
     if prev_code:
         parts.append(f"# Previous script\n```python\n{prev_code}```\n\n# Feedback\n{feedback}\n\n"
                      "Return the full corrected script.")

@@ -38,6 +38,11 @@ def fake_vlm(monkeypatch, coder_replies, eyes_replies):
     return calls
 
 
+def text_parts(parts: list) -> list:
+    """A coder call without its views: checklist, then previous script with feedback, then the build stage."""
+    return [p for p in parts if isinstance(p, str) and p.startswith("# ") and not p.startswith("# Views")]
+
+
 def log(work: Path) -> list[dict]:
     return [json.loads(line) for line in (work / "test_case_3" / "log.jsonl").read_text().splitlines()]
 
@@ -74,7 +79,10 @@ def test_loops_a_and_b_end_in_the_correct_part(one_case, monkeypatch):
     assert events[1]["checklist"]["exact"]["cylindrical_holes_and_bores"][0]["id"] == "H1"  # the sheet, written by code
     planner_call = [parts for stage, parts in calls if stage == "planner"][0]
     assert "# Feature sheet" in planner_call[0] and '"seen_through": "view_3_right"' in planner_call[0]
-    coder_calls = [parts for stage, parts in calls if stage == "coder"]
+    seen = [parts for stage, parts in calls if stage == "coder"]
+    assert all(sum(isinstance(p, dict) for p in parts) == 8 for parts in seen)  # the 8 views, on every attempt
+    assert seen[0][0].startswith("# Views") and seen[0][1] == "view_0_front"  # before the text: same prefix on a retry
+    coder_calls = [text_parts(parts) for parts in seen]
     assert len(coder_calls[0]) == 1  # first attempt: no previous script
     assert '"id": "H1"' in coder_calls[0][0] and "facts.json" not in coder_calls[0][0]
     assert "# Measured from the views" in coder_calls[0][0] and '"revolved_about": "X"' in coder_calls[0][0]
@@ -87,6 +95,7 @@ def test_loops_a_and_b_end_in_the_correct_part(one_case, monkeypatch):
 
 def test_staged_build_retries_a_stage_from_the_best_script(one_case, monkeypatch):
     monkeypatch.setattr(config, "STAGED", True)
+    monkeypatch.setattr(config, "CODER_IMAGES", False, raising=False)
     good, too_small = BUSHING_SCRIPT.replace("OUTER", "127.0"), BUSHING_SCRIPT.replace("OUTER", "100.0")
     no_flange = good.replace("sleeve.union(flange)", "sleeve")
     calls = fake_vlm(monkeypatch, eyes_replies=[], coder_replies=[
@@ -100,6 +109,7 @@ def test_staged_build_retries_a_stage_from_the_best_script(one_case, monkeypatch
     events = [e for e in log(config.WORK_DIR) if e["stage"] not in ("lazy", "planner")]
     assert [e.get("tag") for e in events] == ["fallback", "s0hull", "s1hull", "s2bores", "s3bores"]
     hull, hull2, bores, bores2 = [parts for stage, parts in calls if stage == "coder"]
+    assert all(isinstance(p, str) for p in hull)  # CODER_IMAGES=0: text only
     assert len(hull) == 2 and hull[1].startswith("# Build stage: hull.")
     assert "The script failed" in hull2[1]
     assert no_flange in bores[1] and bores[2].startswith("# Build stage: bores.")
