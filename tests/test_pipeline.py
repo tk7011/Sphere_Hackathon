@@ -1,8 +1,11 @@
 """The whole chain on practice part 3, with the VLM replaced by canned replies, plus the sandbox."""
 import json
+import runpy
 import shutil
+import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -143,6 +146,34 @@ def test_part_deadline_stops_the_loops(one_case, monkeypatch):
     calls = fake_vlm(monkeypatch, coder_replies=[], eyes_replies=[])
     rows = pipeline.run_all(*one_case)
     assert rows[0]["best"] == "fallback" and calls == []
+
+
+def fake_client(content, reasoning, finish_reason="stop"):
+    message = SimpleNamespace(content=content, reasoning_content=reasoning)
+    reply = SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish_reason)])
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=lambda **kw: reply)))
+
+
+def test_answer_filed_under_reasoning_is_used_only_without_thinking(monkeypatch):
+    monkeypatch.setattr(llm, "_client", fake_client("", '{"ok": true}'))
+    assert llm.chat("s", ["p"], timeout=5) == '{"ok": true}'
+    monkeypatch.setattr(llm, "_client", fake_client(None, "long thoughts", "length"))
+    with pytest.raises(ValueError, match=r"finish_reason=length, 13 chars of reasoning"):
+        llm.chat("s", ["p"], timeout=5, thinking=True)
+
+
+def test_json_failure_shows_the_reply(monkeypatch):
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: "I cannot see the part")
+    with pytest.raises(ValueError, match="I cannot see the part"):
+        llm.chat_json("s", ["p"], timeout=5)
+
+
+def test_debug_planner_prints_the_raw_reply(monkeypatch, capsys):
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: 'Plan: {"features": []}')
+    monkeypatch.setattr(sys, "argv", ["debug_planner.py", str(INPUTS / "test_case_3")])
+    runpy.run_path(str(Path(__file__).parents[1] / "tools" / "debug_planner.py"), run_name="__main__")
+    out = capsys.readouterr().out
+    assert 'Plan: {"features": []}' in out and '"volume_mm3": 177662.6' in out
 
 
 def test_json_repair_retry(monkeypatch):

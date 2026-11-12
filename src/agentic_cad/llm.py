@@ -41,9 +41,12 @@ def chat(system: str, parts: list, *, timeout: float, temperature: float = 0.2, 
         messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
     )
     choice = reply.choices[0]
+    reasoning = getattr(choice.message, "reasoning_content", None) or getattr(choice.message, "reasoning", None) or ""
     text = re.sub(r"<think>.*?</think>", "", choice.message.content or "", flags=re.S).strip()
+    if not text and not thinking:  # some reasoning parsers file a no-thinking answer under reasoning
+        text = reasoning.strip()
     if not text:  # typically thinking used up MAX_TOKENS before the answer started
-        raise ValueError(f"empty reply (finish_reason={choice.finish_reason})")
+        raise ValueError(f"empty reply (finish_reason={choice.finish_reason}, {len(reasoning)} chars of reasoning)")
     return text
 
 
@@ -59,4 +62,7 @@ def chat_json(system: str, parts: list, *, timeout: float) -> dict:
     try:
         return _parse(text)
     except ValueError:  # one repair retry
-        return _parse(chat("Return only the corrected, valid JSON object. No prose.", [text], timeout=timeout))
+        try:
+            return _parse(chat("Return only the corrected, valid JSON object. No prose.", [text], timeout=timeout))
+        except ValueError:
+            raise ValueError(f"no valid JSON object in the reply, which began: {text[:300]!r}") from None
