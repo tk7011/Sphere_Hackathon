@@ -11,6 +11,7 @@ OPENAI_BASE_URL=https://api.anthropic.com/v1/ for development.
     python llm_coder.py <inputs_dir> <outputs_dir> [test_case_N ...]
 """
 import base64
+import copy
 import io
 import json
 import os
@@ -43,6 +44,16 @@ MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "12000"))
 TEMPERATURE = float(os.environ["LLM_TEMPERATURE"]) if os.environ.get("LLM_TEMPERATURE") else None
 IMG_PX = int(os.environ.get("LLM_IMG_PX", "768"))
 GOOD_ENOUGH = float(os.environ.get("LLM_GOOD_ENOUGH", "0.97"))
+# Plateau stop: once the best score is >= PLATEAU_MIN, stop a chain after PATIENCE attempts in a row
+# that do not improve it (e.g. test_case_3 sat at 0.970 for 5 iterations on both chains).
+PLATEAU_MIN = float(os.environ.get("LLM_PLATEAU_MIN", "0.95"))
+PATIENCE = int(os.environ.get("LLM_PATIENCE", "2"))
+# Restore the best state after this many failed runs in a row (instead of repairing forever).
+MAX_FAILS_IN_ROW = int(os.environ.get("LLM_MAX_FAILS_IN_ROW", "2"))
+# Hull chain: if the hull seed scores at least this, the model must EDIT it, not rebuild from scratch.
+HULL_EDIT_MIN = float(os.environ.get("LLM_HULL_EDIT_MIN", "0.5"))
+# Cases where some chain already reached GOOD_ENOUGH: the other chains of that case stop early.
+CASE_DONE = {}
 # Independent chains per case, run in parallel; the best result per case wins.
 #   scratch: the model builds the part from nothing
 #   hull:    the model starts from the lazy coder's visual hull (predefined as `hull`)
@@ -175,9 +186,19 @@ slots, the inside of shells, and anything only visible from other views.
 Start from it, e.g. `body = cq.Workplane().add(hull)`, then cut the missing cavities/bores/holes and add
 or trim material so it matches the brief, facts.json and all 8 views. Its faces are faceted polygons
 traced from pixels: never fillet or chamfer the hull's own edges (only edges of features you add).
-If you judge the hull a bad start for this part, you may build from scratch instead; say why.
+{policy}
 Current score and comparison of the hull alone:
 """
+
+HULL_POLICY_EDIT = """EDIT, DON'T REWRITE: the hull alone already scores {seed:.3f}, so its envelope and dimensions are
+largely right. On EVERY turn `result` must be built from `hull`:
+- never rebuild the outer body from scratch or replace the hull with your own primitives;
+- make the smallest changes that fix what the feedback shows: cut the cavities/bores/holes the hull
+  is missing (BLUE regions), add only the material the RED regions show;
+- change one or two features per turn, not the whole part; keep everything that already matches."""
+
+HULL_POLICY_FREE = ("If you judge the hull a bad start for this part (it scores only {seed:.3f}), you may "
+                    "build from scratch instead; say why.")
 
 
 def extract_code(text):
@@ -222,6 +243,7 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
         messages[1]["content"].append({"type": "text", "text": VARIANT_HINT})
     best = (0.0, None)
     seed = []  # extra sandbox arg: the hull STEP, for the hull chain
+    seed_score = None  # proxy score of the hull seed (hull chain only)
 
     if chain == "hull":
         hull_step, hull_png = work_dir / "hull.stp", work_dir / "hull_overlay.png"
@@ -231,7 +253,9 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
             best = (float(res.get("rank", res["score"])), hull_step)  # the hull itself is a candidate
             shutil.copy(hull_step, work_dir / "best_hull_seed.stp")
             log(f"{name}: hull seed score {float(res['score']):.3f} (rank {best[0]:.3f})")
-            extra = [{"type": "text", "text": HULL_INTRO + res["feedback"]
+            seed_score = float(res["score"])
+            policy = (HULL_POLICY_EDIT if seed_score >= HULL_EDIT_MIN else HULL_POLICY_FREE).format(seed=seed_score)
+            extra = [{"type": "text", "text": HULL_INTRO.replace("{policy}", policy) + res["feedback"]
                       + "\n\nOverlay of the hull vs the target (GREY both, RED target-only = material "
                       "the hull lacks, BLUE hull-only = material to remove):"}]
             if hull_png.is_file():
@@ -242,9 +266,30 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
 
     escalations_left = ESCALATE_MAX if ESCALATE_MODEL and ESCALATE_MODEL != MODEL else 0
     stuck = False  # set when an attempt fails or does not improve on the best
+    best_score = seed_score or 0.0  # raw proxy score of the best attempt (best[0] is the rank)
+    # Conversation state right after the best attempt's feedback. Every new attempt starts from here,
+    # so a regression is thrown away instead of becoming the base of the next turn. Initially the
+    # opening message (for the hull chain: the hull seed is the best so far).
+    best_state = copy.deepcopy(messages)
+    no_gain = 0       # scored attempts in a row that did not improve the best
+    fails_in_row = 0  # failed runs in a row
+
+    def restore(note):
+        """Go back to the best state and tell the model why."""
+        nonlocal messages
+        messages = copy.deepcopy(best_state)
+        last = messages[-1]
+        if isinstance(last["content"], list):
+            last["content"] = last["content"] + [{"type": "text", "text": "\n\n" + note}]
+        else:
+            last["content"] = last["content"] + "\n\n" + note
+
     for it in range(1, MAX_ITERS + 1):
         if time.time() > deadline - 30:
             log(f"{name}: deadline reached before iteration {it}")
+            break
+        if CASE_DONE.get(case_dir.name):
+            log(f"{name}: another chain already solved this case, stopping")
             break
         t0 = time.time()
         model = MODEL
@@ -253,12 +298,12 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
             escalations_left -= 1
             log(f"{name}: stuck at {best[0]:.3f}, escalating iteration {it} to {model}")
         try:
-            text = _chat(client, messages, deadline, model)
+            text, finish = _chat(client, messages, deadline, model)
         except Exception as e:  # noqa: BLE001
             if model != MODEL:  # escalation failed (quota, model name...): fall back to the default
                 log(f"{name}: escalation call failed ({type(e).__name__}); retrying with {MODEL}")
                 try:
-                    text = _chat(client, messages, deadline, MODEL)
+                    text, finish = _chat(client, messages, deadline, MODEL)
                 except Exception as e2:  # noqa: BLE001
                     log(f"{name}: LLM call failed on iteration {it}: {type(e2).__name__}: {e2}")
                     break
@@ -269,8 +314,15 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
         messages.append({"role": "assistant", "content": text})
         code = extract_code(text)
         if code is None:
-            messages.append({"role": "user", "content": "No ```python block found. Reply with the full "
-                             "script in exactly one ```python block."})
+            # Used to be silent: test_case_9[hull] lost iterations 1, 4 and 5 this way with no log line.
+            cut = finish == "length"
+            log(f"{name}: iter {it} returned no python block"
+                + (" (reply cut off at the token limit)" if cut else f" (finish_reason={finish})"))
+            messages.append({"role": "user", "content":
+                ("Your reply was cut off at the token limit before the code block ended. Keep the plan "
+                 "to at most 5 lines and return the complete script in exactly one ```python block."
+                 if cut else
+                 "No ```python block found. Reply with the full script in exactly one ```python block.")})
             continue
 
         gaming = _targets_scalars(code, case_dir)
@@ -292,39 +344,70 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
         res = run_sandbox(["exec", code_path, case_dir, step_path, png_path, *seed], exec_budget)
 
         if not res.get("ok"):
+            fails_in_row += 1
             log(f"{name}: iter {it} failed ({time.time() - t0:.0f} s): {res['error'].splitlines()[0][:160]}")
-            messages.append({"role": "user", "content": "The script failed:\n```\n" + res["error"]
-                             + "\n```\nFix it and return the complete script."})
+            if fails_in_row >= MAX_FAILS_IN_ROW:
+                fails_in_row = 0
+                restore(f"Your last {MAX_FAILS_IN_ROW} scripts failed to run (last error: "
+                        f"{res['error'].splitlines()[0][:300]}). They were discarded; you are back at your "
+                        "best version above. Make one small, robust change to it and return the complete script.")
+            else:
+                messages.append({"role": "user", "content": "The script failed:\n```\n" + res["error"]
+                                 + "\n```\nFix it and return the complete script."})
             continue
+        fails_in_row = 0
 
         score = float(res["score"])
         rank = float(res.get("rank", score))  # harshest + small smooth tie-breaker
         log(f"{name}: iter {it} score {score:.3f} (rank {rank:.3f}, {time.time() - t0:.0f} s)")
-        regressed = (work_dir / "best.py").is_file() and rank < best[0] - 0.01
+
+        if seed_score is not None and abs(score - seed_score) < 1e-4:
+            # test_case_9[hull] returned exactly the seed score twice: the edits did nothing.
+            log(f"{name}: iter {it} is identical to the hull seed (no effective change)")
+            restore("Your last script produced a part identical to the hull seed: none of your changes "
+                    "had an effect. Check that `result` is the MODIFIED body (not `hull` itself), that "
+                    "cutters actually intersect the part (positions in the part frame, long enough) and "
+                    "that unions touch it. Return the complete script.")
+            no_gain += 1
+            continue
+
         if rank > best[0] + 0.005:
             stuck = False
-        if rank > best[0]:
-            best = (rank, step_path)
+        improved = rank > best[0]
+        if improved:
+            best, best_score = (rank, step_path), max(best_score, score)
             shutil.copy(code_path, work_dir / "best.py")
+            no_gain = 0
+        else:
+            no_gain += 1
         if score >= GOOD_ENOUGH:
+            CASE_DONE[case_dir.name] = True
             break
-        revert = ""
-        if regressed:
-            revert = (f"\n\nWARNING: this attempt (rank {rank:.3f}) is WORSE than your best (rank {best[0]:.3f}). "
-                      "Discard this attempt's changes. Start again from your best script below and make "
-                      "one careful, targeted improvement:\n```python\n"
-                      + (work_dir / "best.py").read_text() + "\n```")
+        if best_score >= PLATEAU_MIN and no_gain >= PATIENCE:
+            log(f"{name}: plateau at {best_score:.3f} for {no_gain} attempts, stopping")
+            break
+
+        if not improved and rank < best[0] - 0.01:
+            # Regression: discard this attempt entirely and start the next one from the best state.
+            log(f"{name}: iter {it} regressed ({rank:.3f} < best {best[0]:.3f}), restarting from best")
+            restore(f"Your last attempt scored rank {rank:.3f}, WORSE than your best ({best[0]:.3f}). It was "
+                    "discarded and you are back at your best version above. Do not repeat that change: "
+                    "make one different, targeted improvement and return the complete script.")
+            continue
+
         fb = [{"type": "text", "text":
                "Your script ran. Comparison with the target (facts.json + views):\n" + res["feedback"]
                + f"\nBest rank so far: {best[0]:.3f} (rank = proxy score + small bonus for being closer)."
                "\n\nThe image shows the 6 axis-view silhouettes overlaid: GREY = both, RED = target "
                "material you are missing, BLUE = material you have that the target does not. "
                "Fix the largest discrepancies first (volume, missing/extra regions, through-holes). "
-               "Return the complete corrected script." + revert}]
+               "Return the complete corrected script."}]
         if png_path.is_file():
             fb.append(_img(png_path, 1024))
         messages.append({"role": "user", "content": fb})
         _trim_images(messages)
+        if improved:
+            best_state = copy.deepcopy(messages)
 
     return best
 
@@ -333,7 +416,8 @@ _DROPPED_PARAMS = set()  # parameters the endpoint rejected once; never sent aga
 
 
 def _chat(client, messages, deadline, model=None):
-    """One chat completion; retries without any sampling parameter the model rejects."""
+    """One chat completion -> (text, finish_reason); retries without any sampling parameter the
+    model rejects. finish_reason == "length" means the reply was cut off at max_tokens."""
     while True:
         kw = {"model": model or MODEL, "messages": messages, "max_tokens": MAX_TOKENS,
               "timeout": max(10, min(LLM_TIMEOUT_S, deadline - time.time() - 20))}
@@ -343,7 +427,8 @@ def _chat(client, messages, deadline, model=None):
             kw.pop(p, None)
         try:
             resp = client.chat.completions.create(**kw)
-            return resp.choices[0].message.content or ""
+            choice = resp.choices[0]
+            return choice.message.content or "", getattr(choice, "finish_reason", None)
         except Exception as e:  # noqa: BLE001
             msg = str(e).lower()
             bad = [p for p in ("temperature", "max_tokens") if p in kw and p in msg
