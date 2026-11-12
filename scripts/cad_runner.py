@@ -105,6 +105,18 @@ def _feedback(shape, r, spec, ious):
         f"through-hole genus ours {r.get('genus')} | target {spec['genus']}",
         f"silhouette IoU per view: {ious}",
     ]
+    g, tg = r.get("genus"), spec["genus"]
+    if g is None:
+        lines.append("!! GENUS UNMEASURABLE: the solid is not watertight (self-touching faces, zero-thickness "
+                     "walls or open seams). This alone scores 0 on the hole check (20 % of the score). "
+                     "Make every boolean overlap by >= 0.1 mm and avoid faces that just touch.")
+    elif g != tg:
+        lines.append(f"!! GENUS WRONG ({g} vs {tg}): worth 20 % of the score, pass/fail. "
+                     + (f"You have {g - tg} through-passage(s) too many: a blind hole or pocket goes too deep, "
+                        "a cutter pokes out the far side, or two cavities/holes meet inside the part."
+                        if g > tg else
+                        f"You are missing {tg - g} through-passage(s): a through-hole stops short (make the "
+                        "cutter longer than the part), or two holes that should form one passage do not meet."))
     cyls = cylinders_of(to_facts_frame(shape))
     miss = []
     for g in spec["holes"]:
