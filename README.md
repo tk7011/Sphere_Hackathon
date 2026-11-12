@@ -45,12 +45,21 @@ fallback box -> feature sheet (code: facts.json + silhouettes) -> planner (VLM, 
 
 - Loop A: the script crashed or the measurements are off -> back to the coder with the exact deltas (max `MAX_CODER_ROUNDS`).
 - Loop B: the eyes found visual issues -> back to the coder with "fix only these" (max `MAX_EYES_ROUNDS`).
+- A chain is one attempt from scratch, refined in loops A and B. A script or a score the part has seen before ends
+  the chain; while time is left, a new chain starts at a higher temperature (max `CODER_MAX_CHAINS`).
+- The sandbox fuses a script's bodies into one solid and drops a body that floats apart from the largest one.
 - `STAGED=1` replaces loops A and B with a staged build: hull, bores, cuts, edges, polish. Each stage starts from the
   best script so far and gets two tries (max `MAX_STAGE_ROUNDS` coder calls). Off by default; not yet run against a model.
 - The coder sees the 8 views as well as the checklist. `CODER_IMAGES=0` sends it text only, to compare; not yet
   run against a model.
 - A valid `.stp` is on disk for every part from the first second (bounding box); it is only replaced by a
   candidate with a higher proxy score.
+- The output often is a lazy solid, which says nothing about what the model built. So per part the model's best
+  solid of the run is also kept in `MODEL_OUT_DIR`: `test_case_<n>.stp`, its script `test_case_<n>.py` and
+  `test_case_<n>.png` (one row per view: reference, model, difference). The last column of the table, `model`, is its
+  proxy score. The default folder is `<tmp>/sphere/model`, which Jupyter does not show: on the Brev machine add
+  `MODEL_OUT_DIR=model_out` to the run command, and the files land in `~/workspace/sphere-forge/model_out`. A part
+  with no file there got no valid solid from the model in that run.
 
 | path | what |
 | --- | --- |

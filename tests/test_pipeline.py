@@ -16,6 +16,7 @@ from conftest import BUSHING_SCRIPT, INPUTS
 @pytest.fixture
 def one_case(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORK_DIR", tmp_path / "work")
+    monkeypatch.setattr(config, "MODEL_OUT_DIR", tmp_path / "model")
     (tmp_path / "work").mkdir()
     shutil.copytree(INPUTS / "test_case_3", tmp_path / "in" / "test_case_3")
     return tmp_path / "in", tmp_path / "out"
@@ -23,10 +24,13 @@ def one_case(tmp_path, monkeypatch):
 
 def fake_vlm(monkeypatch, coder_replies, eyes_replies):
     calls = []
+    fake_vlm.coder_temperatures = []
 
     def chat(system, parts, *, timeout, temperature=0.2, thinking=False):
         stage = "planner" if "CAD planner" in system else "coder" if "CadQuery code" in system else "eyes"
         calls.append((stage, parts))
+        if stage == "coder":
+            fake_vlm.coder_temperatures.append(temperature)
         if stage == "planner":
             return 'Here is the plan: {"name": "bushing", "features": [], "targets": {"volume_mm3": 1}}'
         if stage == "coder":
@@ -54,6 +58,30 @@ def test_without_llm_every_part_gets_a_valid_fallback(one_case, monkeypatch):
     assert validator.load_solid(one_case[1] / "test_case_3.stp")[0] is not None
 
 
+def test_every_lazy_candidate_is_scored_by_the_pipeline(one_case, monkeypatch):
+    """The lazy coder's own pick left a better candidate behind on parts 7 and 8: the pipeline's proxies choose now."""
+    import cadquery as cq
+    from conftest import bushing
+
+    def export_step(shape, path):
+        if shape is None:
+            raise ValueError("no export")
+        cq.exporters.export(shape, path, exportType="STEP")
+
+    lazy = SimpleNamespace(export_step=export_step, candidates=lambda case_dir: [
+        ("small", bushing(100.0)), ("broken", None), ("right", bushing()), ("box", bushing(90.0))])
+    monkeypatch.setitem(sys.modules, "lazy_coder", lazy)
+    monkeypatch.setattr(llm, "available", lambda: False)
+    rows = pipeline.run_all(*one_case)
+
+    assert rows[0]["best"] == "lazy:right" and rows[0]["total"] > 0.97, rows
+    events = log(config.WORK_DIR)
+    assert [e["tag"] for e in events if e["stage"] == "candidate"] == ["lazy:small", "lazy:right", "lazy:box"]  # no fallback box
+    assert [e["note"] for e in events if e["stage"] == "lazy"] == ["broken: ValueError: no export"]
+    assert validator.validate(one_case[1] / "test_case_3.stp", json.loads(
+        (INPUTS / "test_case_3" / "facts.json").read_text())).ok
+
+
 def test_loops_a_and_b_end_in_the_correct_part(one_case, monkeypatch):
     good, too_small = BUSHING_SCRIPT.replace("OUTER", "127.0"), BUSHING_SCRIPT.replace("OUTER", "100.0")
     no_flange = good.replace("sleeve.union(flange)", "sleeve")
@@ -69,7 +97,7 @@ def test_loops_a_and_b_end_in_the_correct_part(one_case, monkeypatch):
     )
     rows = pipeline.run_all(*one_case)
 
-    assert rows[0]["best"] == "b1a0" and rows[0]["total"] > 0.97, rows
+    assert rows[0]["best"] == "c0b1a0" and rows[0]["total"] > 0.97, rows
     assert validator.validate(one_case[1] / "test_case_3.stp", json.loads(
         (INPUTS / "test_case_3" / "facts.json").read_text())).ok
     events = [e for e in log(config.WORK_DIR) if e["stage"] != "lazy"]  # lazy_coder lives in scripts/, not importable here
@@ -130,6 +158,64 @@ def test_a_worse_candidate_never_replaces_the_output(one_case, monkeypatch):
     assert (one_case[1] / "test_case_3.stp").read_bytes() == best
 
 
+def test_the_models_best_solid_is_kept_apart_from_the_output(one_case, monkeypatch, capsys):
+    """When the lazy or an earlier solid wins, the output says nothing about what the model built."""
+    from PIL import Image
+    good, small, smaller = (BUSHING_SCRIPT.replace("OUTER", d) for d in ("127.0", "100.0", "95.0"))
+    fake_vlm(monkeypatch, coder_replies=[good], eyes_replies=[{"ok": True}])
+    pipeline.run_all(*one_case)
+    kept = config.MODEL_OUT_DIR / "test_case_3.py"
+    assert kept.read_text() == good
+
+    monkeypatch.setattr(config, "MAX_EYES_ROUNDS", 0)
+    monkeypatch.setattr(config, "CODER_MAX_CHAINS", 1)
+    fake_vlm(monkeypatch, coder_replies=[small, smaller], eyes_replies=[])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "existing"
+    assert kept.read_text() == small  # this run's best model script, not its last and not the earlier run's
+    solid, why = validator.load_solid(kept.with_suffix(".stp"))
+    assert solid is not None and solid.Volume() < 0.9 * 177662.6, why
+    assert Image.open(kept.with_suffix(".png")).size == (3 * 512, 8 * 512)  # reference | ours | diff for each view
+    totals = [e["total"] for e in log(config.WORK_DIR) if e["stage"] == "candidate" and e["tag"].startswith("c0")]
+    assert rows[0]["model"] == totals[-2] and rows[0]["model"] < rows[0]["total"]
+    assert f"{rows[0]['model']:.3f}" in capsys.readouterr().out.splitlines()[-2]  # the table shows it per part
+
+    fake_vlm(monkeypatch, coder_replies=["import cadquery as cq\nresult = 1 / 0\n"], eyes_replies=[])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["model"] is None and not list(config.MODEL_OUT_DIR.glob("test_case_3.*"))  # nothing stale is left
+
+
+def test_a_repeated_script_or_score_ends_the_chain_and_a_fresh_one_starts(one_case, monkeypatch):
+    """Real runs: 7 byte-identical scripts for one part, the same score 6 to 9 times for others."""
+    monkeypatch.setattr(config, "CODER_MAX_CHAINS", 3)
+    good, too_small = BUSHING_SCRIPT.replace("OUTER", "127.0"), BUSHING_SCRIPT.replace("OUTER", "100.0")
+    calls = fake_vlm(monkeypatch, eyes_replies=[{"ok": True}], coder_replies=[
+        too_small,  # chain 0: valid, volume off
+        too_small + "  # try again\n",  # the same script but for a comment: stuck, chain 0 ends
+        too_small + "x = 1\n",  # chain 1: another script with the same score: stuck, chain 1 ends
+        good])  # chain 2
+    rows = pipeline.run_all(*one_case)
+
+    assert rows[0]["best"] == "c2b0a0" and rows[0]["total"] > 0.97, rows
+    assert fake_vlm.coder_temperatures == [0.2, 0.2, 0.8, 0.8]  # later chains spread out
+    first, retry, fresh1, fresh2 = [text_parts(parts) for stage, parts in calls if stage == "coder"]
+    assert len(first) == 1 and "volume is" in retry[1]  # a chain refines as before
+    assert len(fresh1) == 1 and len(fresh2) == 1  # a new chain starts without a previous script
+    stuck = [(e["tag"], e["note"]) for e in log(config.WORK_DIR) if "stuck" in e.get("note", "")]
+    assert [tag for tag, _ in stuck] == ["c0b0a1", "c1b0a0"], stuck
+    assert [e["stage"] for e in log(config.WORK_DIR)].count("eyes") == 1  # a stuck chain does not go to the eyes
+
+
+def test_chains_stop_at_the_limit(one_case, monkeypatch):
+    monkeypatch.setattr(config, "CODER_MAX_CHAINS", 2)
+    monkeypatch.setattr(config, "MAX_EYES_ROUNDS", 0)  # a chain is loop A only: three tries
+    scripts = [BUSHING_SCRIPT.replace("OUTER", f"{d}.0") for d in (100, 101, 102, 103, 104, 105, 106)]
+    fake_vlm(monkeypatch, coder_replies=list(scripts), eyes_replies=[])  # 7 different scripts, all off
+    pipeline.run_all(*one_case)
+    tags = [e["tag"] for e in log(config.WORK_DIR) if e["stage"] == "candidate" and e["tag"].startswith("c")]
+    assert tags == ["c0b0a0", "c0b0a1", "c0b0a2", "c1b0a0", "c1b0a1", "c1b0a2"], tags
+
+
 def test_parts_run_side_by_side(one_case, monkeypatch):
     shutil.copytree(one_case[0] / "test_case_3", one_case[0] / "test_case_30")
     both_planning = threading.Barrier(2, timeout=60)  # breaks unless both parts plan at the same time
@@ -144,7 +230,7 @@ def test_parts_run_side_by_side(one_case, monkeypatch):
     monkeypatch.setattr(llm, "chat", chat)
     monkeypatch.setattr(llm, "available", lambda: True)
     rows = pipeline.run_all(*one_case)
-    assert [r["best"] for r in rows] == ["b0a0", "b0a0"], rows
+    assert [r["best"] for r in rows] == ["c0b0a0", "c0b0a0"], rows
 
 
 def test_failed_planner_coder_and_eyes_replies_do_not_end_the_part(one_case, monkeypatch):
@@ -163,7 +249,7 @@ def test_failed_planner_coder_and_eyes_replies_do_not_end_the_part(one_case, mon
     monkeypatch.setattr(llm, "chat", chat)
     monkeypatch.setattr(llm, "available", lambda: True)
     rows = pipeline.run_all(*one_case)
-    assert rows[0]["best"] == "b0a1", rows  # b0a0 was the cut-off reply
+    assert rows[0]["best"] == "c0b0a1", rows  # b0a0 was the cut-off reply
     notes = [e["note"] for e in log(config.WORK_DIR) if e["stage"] == "error"]
     assert [n.split(":")[0] for n in notes] == ["planner", "eyes"], notes
     plan = next(e for e in log(config.WORK_DIR) if e["stage"] == "planner")["checklist"]
@@ -174,7 +260,7 @@ def test_unreadable_features_fall_back_to_the_raw_facts(one_case, monkeypatch):
     monkeypatch.setattr(features, "read", lambda case: 1 / 0)
     calls = fake_vlm(monkeypatch, coder_replies=[BUSHING_SCRIPT.replace("OUTER", "127.0")], eyes_replies=[{"ok": True}])
     rows = pipeline.run_all(*one_case)
-    assert rows[0]["best"] == "b0a0", rows
+    assert rows[0]["best"] == "c0b0a0", rows
     assert '"centres": [[10.8, 66.04, 66.04]]' in calls[0][1][0]  # the planner got facts.json as it is
 
 
@@ -234,6 +320,21 @@ def test_examples_build_one_valid_solid(example, tmp_path):
     step, error = sandbox.run_script(example.read_text(), tmp_path, example.stem)
     assert not error, error
     assert validator.load_solid(step)[0] is not None
+
+
+def test_sandbox_exports_one_solid(tmp_path):
+    """Real runs lost parts 1, 5 and 7 to "the result has N solids": touching bodies are fused, a floating one is dropped."""
+    def volume(name: str, result: str) -> float:
+        step, error = sandbox.run_script(f"import cadquery as cq\nresult = {result}\n", tmp_path, name)
+        assert not error, error
+        solid, why = validator.load_solid(step)
+        assert solid is not None, why
+        return solid.Volume()
+
+    box = 'cq.Workplane("XY").box(10, 10, 10, centered=False)'
+    assert volume("overlap", f"{box}.add({box}.translate((5, 0, 0)))") == pytest.approx(1500)
+    assert volume("apart", f'{box}.add(cq.Workplane("XY").box(2, 2, 2).translate((50, 0, 0)))') == pytest.approx(1000)
+    assert volume("single", box) == pytest.approx(1000)
 
 
 def test_sandbox_reports_errors_and_timeouts(tmp_path):

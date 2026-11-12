@@ -20,7 +20,7 @@ def extract_code(text: str) -> str:
 
 
 def write(case: Case, sheet: dict, checklist: dict, prev_code: str | None, feedback: str | None, timeout: float,
-          stage: str | None = None) -> str:
+          stage: str | None = None, temperature: float = 0.2) -> str:
     # facts.json reaches the coder as checklist["exact"], see planner.plan
     parts = []
     if config.CODER_IMAGES and case.views:  # before the text: every retry for a part then starts with the same prefix
@@ -34,4 +34,4 @@ def write(case: Case, sheet: dict, checklist: dict, prev_code: str | None, feedb
                      "Return the full corrected script.")
     if stage:  # staged build: only this part of the checklist is due now
         parts.append(f"# Build stage: {stage}")
-    return extract_code(llm.chat(SYSTEM, parts, timeout=timeout, thinking=config.THINKING))
+    return extract_code(llm.chat(SYSTEM, parts, timeout=timeout, temperature=temperature, thinking=config.THINKING))

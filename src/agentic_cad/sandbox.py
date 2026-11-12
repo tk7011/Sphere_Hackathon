@@ -30,7 +30,20 @@ def _child(script: str, step: str) -> None:
     exec(compile(Path(script).read_text(encoding="utf-8"), script, "exec"), scope)
     if "result" not in scope:
         sys.exit("the script must assign the final solid to a variable named `result`")
-    cq.exporters.export(scope["result"], step, exportType="STEP")
+    cq.exporters.export(_one_solid(cq, scope["result"]), step, exportType="STEP")
+
+
+def _one_solid(cq, result):
+    """Several bodies -> fuse them; still disjoint (a floating feature) -> keep the largest by volume."""
+    shapes = result.vals() if isinstance(result, cq.Workplane) else [result]
+    solids = [s for shape in shapes if hasattr(shape, "Solids") for s in shape.Solids()]
+    if len(solids) <= 1:
+        return result
+    try:
+        parts = solids[0].fuse(*solids[1:]).clean().Solids()
+    except Exception:
+        parts = solids
+    return max(parts, key=lambda s: s.Volume())
 
 
 if __name__ == "__main__":

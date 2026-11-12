@@ -8,6 +8,7 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "")
 TIME_BUDGET_S = float(os.environ.get("TIME_BUDGET_S", 3600))  # whole run, all parts (hard limit 1 h; pipeline keeps 5 % reserve)
 MAX_CODER_ROUNDS = int(os.environ.get("MAX_CODER_ROUNDS", 3))  # loop A: crash / params off
 MAX_EYES_ROUNDS = int(os.environ.get("MAX_EYES_ROUNDS", 2))  # loop B: visual issues
+CODER_MAX_CHAINS = int(os.environ.get("CODER_MAX_CHAINS", 6))  # attempts from scratch per part, while time is left
 STAGED = os.environ.get("STAGED", "0") == "1"  # coder builds hull, bores, cuts, edges in turn instead of loops A/B
 MAX_STAGE_ROUNDS = int(os.environ.get("MAX_STAGE_ROUNDS", 8))  # coder calls per part with STAGED=1
 SCRIPT_TIMEOUT_S = 60 # one generated CadQuery script
@@ -18,3 +19,5 @@ CODER_IMAGES = os.environ.get("CODER_IMAGES", "1") == "1"  # the coder sees the 
 MIN_STEP_S = 20 # do not start another LLM round with less time left for the part
 IMAGE_PX = 768  # longest side of images sent to the VLM
 WORK_DIR = Path(tempfile.gettempdir()) / "sphere"  # candidates and logs; only final .stp go to the output dir
+# per part the model's best solid, its script and a picture, also when another solid is the output
+MODEL_OUT_DIR = Path(os.environ.get("MODEL_OUT_DIR") or WORK_DIR / "model").expanduser()

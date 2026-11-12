@@ -59,11 +59,12 @@ def _to_3d(pts, shape_hw, bbox, u, v):
     return out
 
 
-def _prism(mask, bbox, u, v, ax):
+def _prism(mask, bbox, u, v, ax, fill_holes=False):
+    """fill_holes drops the inner contours: a window seen in one view is otherwise a tunnel through the whole part."""
     solids = []
     for outer, holes in _contours(mask):
         ow = cq.Wire.makePolygon(_to_3d(outer, mask.shape, bbox, u, v), close=True)
-        iws = [cq.Wire.makePolygon(_to_3d(h, mask.shape, bbox, u, v), close=True) for h in holes]
+        iws = [] if fill_holes else [cq.Wire.makePolygon(_to_3d(h, mask.shape, bbox, u, v), close=True) for h in holes]
         face = cq.Face.makeFromWires(ow, iws)
         d = [0.0, 0.0, 0.0]
         d[ax] = bbox[ax]
@@ -102,13 +103,13 @@ def _usable(shape):
         return None
 
 
-def visual_hull(case_dir, spec):
+def visual_hull(case_dir, spec, fill_holes=False):
     views = case_views(str(case_dir))
     hull = None
     for name, (u, v, ax) in PRISMS.items():
         if name not in views:
             continue
-        prism = _prism(image_mask(views[name]), spec["bbox"], u, v, ax)
+        prism = _prism(image_mask(views[name]), spec["bbox"], u, v, ax, fill_holes)
         if prism is None:
             continue
         hull = prism if hull is None else hull.intersect(prism)
@@ -120,19 +121,21 @@ def candidates(case_dir):
     case_dir = Path(case_dir)
     spec = parse_facts(case_dir / "facts.json")
     out = []
-    hull = None
-    try:
-        hull = _usable(visual_hull(case_dir, spec))
-    except Exception:
-        pass
-    if hull is not None:
+    for label, fill_holes in (("hull", False), ("filled hull", True)):
+        hull = None
+        try:
+            hull = _usable(visual_hull(case_dir, spec, fill_holes))
+        except Exception:
+            pass
+        if hull is None:
+            continue
         try:
             holed = _usable(cut_holes(hull, spec)[0])
             if holed is not None:
-                out.append(("hull + facts holes", holed))
+                out.append((f"{label} + facts holes", holed))
         except Exception:
             pass
-        out.append(("hull", hull))
+        out.append((label, hull))
     if spec["bosses"]:
         try:
             built = _usable(build_from_facts(spec)[0])

@@ -1,10 +1,14 @@
 """Per-part orchestration: fallback -> feature sheet -> planner -> coder/validator (loop A) -> render/proxies/eyes (loop B) -> select."""
 import json
+import re
+import shutil
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from PIL import Image
 
 from . import coder, config, eyes, fallback, features, llm, planner, proxies, render, sandbox, select, validator
 from .io import Case, load_cases
@@ -60,6 +64,7 @@ class Part:
         self.dir = config.WORK_DIR / case.name
         self.dir.mkdir(parents=True, exist_ok=True)
         self.best, self.best_tag, self.scores = None, "fallback", {}
+        self.model_best = None  # proxy total of the best solid the model built in this run
         self.started = time.monotonic()
         self._fallback()
         self.seconds = time.monotonic() - self.started  # run_all adds the LLM stages
@@ -79,19 +84,24 @@ class Part:
             self.offer(box, "fallback")
 
     def _lazy(self) -> bool:
-        """V0 lazy coder (visual hull + facts holes, facts build or bbox): official 0.693 on its own.
-        It becomes the candidate the LLM stages must beat."""
+        """V0 lazy coder (visual hulls with and without facts holes, facts build, bbox): official 0.693 on its own.
+        Every candidate is scored here, so the best one by our proxies is what the LLM stages must beat."""
         try:
             import lazy_coder  # scripts/ is on sys.path when run as python scripts/main.py
             case_dir = next(iter(self.case.views.values())).parent.parent
-            shape, how = lazy_coder.lazy_part(str(case_dir), str(self.dir))
-            step = self.dir / "lazy.stp"
-            lazy_coder.export_step(shape, str(step))
+            found = lazy_coder.candidates(str(case_dir))
         except Exception as exc:
             self.log("lazy", ok=False, note=f"{type(exc).__name__}: {exc}")
             return False
-        rep, scores, _, _ = self.offer(step, f"lazy:{how}")
-        return scores is not None
+        scored = False
+        for i, (label, shape) in enumerate(found):
+            step = self.dir / f"lazy{i}.stp"
+            try:
+                lazy_coder.export_step(shape, str(step))
+                scored |= self.offer(step, f"lazy:{label}")[1] is not None
+            except Exception as exc:  # one bad candidate must not cost the others
+                self.log("lazy", ok=False, note=f"{label}: {type(exc).__name__}: {exc}")
+        return scored
 
     def log(self, stage: str, **data) -> None:
         event = {"t": round(time.monotonic() - self.started, 1), "stage": stage, **data}
@@ -116,10 +126,30 @@ class Part:
                  scores=scores, feedback=rep.feedback)
         return rep, scores, shots, ious
 
+    def keep_model(self, step: Path, scores: dict | None, shots: dict) -> None:
+        """Copy the model's best solid so far, its script and a picture to MODEL_OUT_DIR: the output may be another solid."""
+        if scores is None or (self.model_best is not None and scores["total"] <= self.model_best):
+            return
+        self.model_best = scores["total"]
+        try:
+            config.MODEL_OUT_DIR.mkdir(parents=True, exist_ok=True)
+            kept = config.MODEL_OUT_DIR / f"{self.case.name}.stp"
+            shutil.copyfile(step, kept)
+            shutil.copyfile(step.with_suffix(".py"), kept.with_suffix(".py"))
+            panels = [render.panel(path, *shots[view]) for view, path in self.case.views.items() if view in shots]
+            sheet = Image.new("RGB", (panels[0].width, sum(p.height for p in panels)), "white")
+            for i, p in enumerate(panels):  # one row per view: reference | ours | difference
+                sheet.paste(p, (0, i * p.height))
+            sheet.save(kept.with_suffix(".png"))
+        except Exception as exc:  # an extra to look at: it never costs the part
+            self.log("error", note=f"model output: {type(exc).__name__}: {exc}")
+
     def run(self, deadline: float) -> None:
         def left() -> float:
             return deadline - time.monotonic()
 
+        for stale in config.MODEL_OUT_DIR.glob(f"{self.case.name}.*"):  # an earlier run's model output
+            stale.unlink(missing_ok=True)
         if left() < config.MIN_STEP_S:
             return self.log("time guard", note="no time left for this part")
         try:
@@ -135,31 +165,53 @@ class Part:
         self.log("planner", checklist=checklist, measured=sheet["measured"])
         if config.STAGED:
             return self._staged(sheet, checklist, left)
+        tried, totals = set(), set()  # scripts and proxy totals this part has seen: a repeat means the coder is stuck
+        for c in range(config.CODER_MAX_CHAINS):
+            if left() < config.MIN_STEP_S:
+                return self.log("time guard", note="part deadline reached")
+            if self._chain(c, sheet, checklist, left, tried, totals):
+                return
+
+    def _chain(self, c: int, sheet: dict, checklist: dict, left, tried: set, totals: set) -> bool:
+        """One attempt from scratch, refined in loops A and B. False = stuck or rounds used up: a new chain may start."""
+        temperature = 0.2 if c == 0 else 0.8  # later chains must not repeat chain 0
         code = feedback = None
         for b in range(config.MAX_EYES_ROUNDS + 1):
             good = None  # last attempt of this round that is one valid solid
             for a in range(config.MAX_CODER_ROUNDS):  # loop A: crash / params off
                 if left() < config.MIN_STEP_S:
-                    return self.log("time guard", note="part deadline reached")
-                tag = f"b{b}a{a}"
+                    return False  # run() logs the time guard
+                tag = f"c{c}b{b}a{a}"
                 try:
-                    code = coder.write(self.case, sheet, checklist, code, feedback, left())
+                    code = coder.write(self.case, sheet, checklist, code, feedback, left(), temperature=temperature)
                 except Exception as exc:  # e.g. thinking used up MAX_TOKENS: counts as a failed try
                     self.log("coder", tag=tag, ok=False, note=f"{type(exc).__name__}: {exc}")
                     continue
+                key = "".join(re.sub(r"#.*", "", code).split())  # the script without comments and whitespace
+                if key in tried:
+                    self.log("coder", tag=tag, ok=False, note="stuck: the same script as an earlier try")
+                    return False
+                tried.add(key)
                 step, error = sandbox.run_script(code, self.dir, tag, min(config.SCRIPT_TIMEOUT_S, max(left(), 1)))
                 if error:
                     feedback = "The script failed:\n" + error
                     self.log("coder", tag=tag, ok=False, feedback=feedback)
                     continue
                 rep, scores, shots, ious = self.offer(step, tag)
+                self.keep_model(step, scores, shots)
+                if scores and not rep.ok:
+                    total = round(scores["total"], 4)
+                    if total in totals:
+                        self.log("coder", tag=tag, ok=False, note="stuck: the same score as an earlier try")
+                        return False
+                    totals.add(total)
                 feedback = "The validator measured the solid: " + rep.feedback
                 if scores:
                     good = (tag, code, rep, scores, shots, ious)
                 if rep.ok:
                     break
             if good is None or b == config.MAX_EYES_ROUNDS or left() < config.MIN_STEP_S:
-                return
+                return False
             tag, code, rep, scores, shots, ious = good
             panels = {v: render.panel(p, *shots[v]) for v, p in self.case.views.items() if v in shots}
             for view, img in panels.items():
@@ -172,9 +224,10 @@ class Part:
             looks_ok = eyes.is_ok(verdict)
             self.log("eyes", tag=tag, ok=looks_ok, verdict=verdict)
             if looks_ok and rep.ok:
-                return
+                return True
             feedback = "\n".join(([] if rep.ok else ["The validator measured the solid: " + rep.feedback])
                                  + ([] if looks_ok else [eyes.as_feedback(verdict)]))
+        return False
 
     def _staged(self, sheet: dict, checklist: dict, left) -> None:
         """Hull first, then one feature group per stage. A stage starts from the best script so far and gets two tries."""
@@ -203,7 +256,8 @@ class Part:
                     self.log("coder", tag=tag, ok=False, feedback=error)
                     again = (code, "The script failed:\n" + error)
                 else:
-                    rep, scores, _, ious = self.offer(step, tag)
+                    rep, scores, shots, ious = self.offer(step, tag)
+                    self.keep_model(step, scores, shots)
                     if rep.ok:
                         return
                     if scores is None:  # not one valid solid
@@ -221,9 +275,11 @@ class Part:
 
 def print_table(rows: list[dict]) -> None:
     cols = ["total", "volume", "surface", "dimensions", "holes"]
-    print(f"\n{'part':<14}{'best':<10}" + "".join(f"{c:>11}" for c in cols) + f"{'seconds':>9}")
+    print(f"\n{'part':<14}{'best':<10}" + "".join(f"{c:>11}" for c in cols) + f"{'seconds':>9}{'model':>8}")
     for r in rows:
-        print(f"{r['part']:<14}{r['best']:<10}" + "".join(f"{r.get(c, 0):>11.3f}" for c in cols) + f"{r['seconds']:>9.1f}")
+        model = r.get("model")  # the model's best total in this run, whatever became the output
+        print(f"{r['part']:<14}{r['best']:<10}" + "".join(f"{r.get(c, 0):>11.3f}" for c in cols) + f"{r['seconds']:>9.1f}"
+              + (f"{model:>8.3f}" if model is not None else ""))
     if rows:
         print(f"{'mean':<24}{sum(r.get('total', 0) for r in rows) / len(rows):>11.3f}   (own proxies, not the hidden scorer)")
 
@@ -255,7 +311,7 @@ def run_all(input_dir: Path, output_dir: Path) -> list[dict]:
     with ThreadPoolExecutor(max_workers=max(1, len(todo))) as pool:
         list(pool.map(lambda part: _run(part, budget_end), todo))
 
-    rows = [{"part": p.case.name, "best": p.best_tag, **p.scores, "seconds": p.seconds} for p in parts]
+    rows = [{"part": p.case.name, "best": p.best_tag, **p.scores, "seconds": p.seconds, "model": p.model_best} for p in parts]
     (config.WORK_DIR / "summary.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print_table(rows)
     return rows
