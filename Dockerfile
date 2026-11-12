@@ -33,4 +33,7 @@ ENV PATH="/app/.venv/bin:$PATH"
 #     OPENAI_MODEL=<model> \
 #     TIME_BUDGET_S=3600
 
+# The model's own results (README: Repo overview) stay under /tmp in the image, never beside the output dir
+ENV MODEL_OUT_DIR=/tmp/sphere/model
+
 CMD ["python", "scripts/main.py"]

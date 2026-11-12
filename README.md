@@ -54,6 +54,14 @@ fallback box -> feature sheet (code: facts.json + silhouettes) -> planner (VLM, 
   run against a model.
 - A valid `.stp` is on disk for every part from the first second (bounding box); it is only replaced by a
   candidate with a higher proxy score.
+- The output often is a lazy solid, which says nothing about what the model built. So per part the model's best
+  solid of the run is also kept in a folder beside the output dir, named `<output dir>_model`: with
+  `--output_dir out_x` on the Brev machine that is `~/workspace/sphere-forge/out_x_model`, visible in Jupyter. It
+  holds `test_case_<n>.stp`, its script `test_case_<n>.py` and `test_case_<n>.png` (one labelled row per view:
+  reference, model, difference). The last column of the table, `model`, is its proxy score. A part with no file
+  there got no valid solid from the model in that run; files of an earlier run are removed when a part starts.
+  `MODEL_OUT_DIR` names another folder. The image sets it to `/tmp/sphere/model` (Dockerfile), and `/tmp` is also
+  used where the folder beside the output dir cannot be written.
 
 | path | what |
 | --- | --- |

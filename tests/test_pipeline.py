@@ -16,6 +16,7 @@ from conftest import BUSHING_SCRIPT, INPUTS
 @pytest.fixture
 def one_case(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORK_DIR", tmp_path / "work")
+    monkeypatch.setattr(config, "MODEL_OUT_DIR", tmp_path / "model")
     (tmp_path / "work").mkdir()
     shutil.copytree(INPUTS / "test_case_3", tmp_path / "in" / "test_case_3")
     return tmp_path / "in", tmp_path / "out"
@@ -155,6 +156,52 @@ def test_a_worse_candidate_never_replaces_the_output(one_case, monkeypatch):
     rows = pipeline.run_all(*one_case)
     assert rows[0]["best"] == "existing"
     assert (one_case[1] / "test_case_3.stp").read_bytes() == best
+
+
+def test_the_models_best_solid_is_kept_apart_from_the_output(one_case, monkeypatch, capsys):
+    """When the lazy or an earlier solid wins, the output says nothing about what the model built."""
+    from PIL import Image
+    good, small, smaller = (BUSHING_SCRIPT.replace("OUTER", d) for d in ("127.0", "100.0", "95.0"))
+    fake_vlm(monkeypatch, coder_replies=[good], eyes_replies=[{"ok": True}])
+    pipeline.run_all(*one_case)
+    kept = config.MODEL_OUT_DIR / "test_case_3.py"
+    assert kept.read_text() == good
+
+    monkeypatch.setattr(config, "MAX_EYES_ROUNDS", 0)
+    monkeypatch.setattr(config, "CODER_MAX_CHAINS", 1)
+    fake_vlm(monkeypatch, coder_replies=[small, smaller], eyes_replies=[])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "existing"
+    assert kept.read_text() == small  # this run's best model script, not its last and not the earlier run's
+    solid, why = validator.load_solid(kept.with_suffix(".stp"))
+    assert solid is not None and solid.Volume() < 0.9 * 177662.6, why
+    assert Image.open(kept.with_suffix(".png")).size == (3 * 512, 8 * (512 + 30))  # per view a label strip, then reference | model | difference
+    totals = [e["total"] for e in log(config.WORK_DIR) if e["stage"] == "candidate" and e["tag"].startswith("c0")]
+    assert rows[0]["model"] == totals[-2] and rows[0]["model"] < rows[0]["total"]
+    assert f"{rows[0]['model']:.3f}" in capsys.readouterr().out.splitlines()[-2]  # the table shows it per part
+
+    fake_vlm(monkeypatch, coder_replies=["import cadquery as cq\nresult = 1 / 0\n"], eyes_replies=[])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["model"] is None and not list(config.MODEL_OUT_DIR.glob("test_case_3.*"))  # nothing stale is left
+
+
+def test_model_folder_is_beside_the_output_dir_or_under_tmp(one_case, monkeypatch):
+    """Without MODEL_OUT_DIR the folder is "<output dir>_model": on Jupyter that is visible next to the run's outputs."""
+    monkeypatch.setattr(config, "MODEL_OUT_DIR", "")
+    monkeypatch.setattr(config, "MAX_EYES_ROUNDS", 0)
+    monkeypatch.setattr(config, "CODER_MAX_CHAINS", 1)
+    small = BUSHING_SCRIPT.replace("OUTER", "100.0")
+    fake_vlm(monkeypatch, coder_replies=[small], eyes_replies=[])
+    pipeline.run_all(*one_case)
+    beside = one_case[1].with_name("out_model")
+    assert sorted(p.name for p in beside.iterdir()) == ["test_case_3.png", "test_case_3.py", "test_case_3.stp"]
+    assert [p.name for p in one_case[1].iterdir()] == ["test_case_3.stp"]  # the output dir holds the solids only
+
+    shutil.rmtree(beside)
+    beside.write_text("in the way")  # stands for a parent the container may not write to
+    fake_vlm(monkeypatch, coder_replies=[small], eyes_replies=[])
+    pipeline.run_all(*one_case)
+    assert (config.WORK_DIR / "model" / "test_case_3.py").read_text() == small
 
 
 def test_a_repeated_script_or_score_ends_the_chain_and_a_fresh_one_starts(one_case, monkeypatch):

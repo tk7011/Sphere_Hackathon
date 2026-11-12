@@ -1,11 +1,14 @@
 """Per-part orchestration: fallback -> feature sheet -> planner -> coder/validator (loop A) -> render/proxies/eyes (loop B) -> select."""
 import json
 import re
+import shutil
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from PIL import Image, ImageDraw
 
 from . import coder, config, eyes, fallback, features, llm, planner, proxies, render, sandbox, select, validator
 from .io import Case, load_cases
@@ -61,6 +64,9 @@ class Part:
         self.dir = config.WORK_DIR / case.name
         self.dir.mkdir(parents=True, exist_ok=True)
         self.best, self.best_tag, self.scores = None, "fallback", {}
+        self.model_best = None  # proxy total of the best solid the model built in this run
+        self.model_dir = (Path(config.MODEL_OUT_DIR).expanduser() if config.MODEL_OUT_DIR
+                          else output_dir.with_name(output_dir.name + "_model"))
         self.started = time.monotonic()
         self._fallback()
         self.seconds = time.monotonic() - self.started  # run_all adds the LLM stages
@@ -122,10 +128,39 @@ class Part:
                  scores=scores, feedback=rep.feedback)
         return rep, scores, shots, ious
 
+    def keep_model(self, step: Path, scores: dict | None, shots: dict) -> None:
+        """Copy the model's best solid so far, its script and a picture to the model folder: the output may be another solid."""
+        if scores is None or (self.model_best is not None and scores["total"] <= self.model_best):
+            return
+        self.model_best = scores["total"]
+        try:
+            try:
+                self.model_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:  # e.g. the container may only write to the output dir and /tmp
+                self.model_dir = config.WORK_DIR / "model"
+                self.model_dir.mkdir(parents=True, exist_ok=True)
+            kept = self.model_dir / f"{self.case.name}.stp"
+            shutil.copyfile(step, kept)
+            shutil.copyfile(step.with_suffix(".py"), kept.with_suffix(".py"))
+            panels = {view: render.panel(path, *shots[view]) for view, path in self.case.views.items() if view in shots}
+            height, strip = next(iter(panels.values())).height, 30  # a label strip above each row, clear of the part
+            sheet = Image.new("RGB", (3 * height, len(panels) * (height + strip)), "white")
+            draw = ImageDraw.Draw(sheet)
+            for i, (view, p) in enumerate(panels.items()):
+                sheet.paste(p, (0, i * (height + strip) + strip))
+                draw.text((8, i * (height + strip) + 6), f"{view}: reference | model ({step.stem}, total {scores['total']:.3f}) | "
+                          "difference (red = missing, blue = extra)", fill="black", font_size=18)
+            sheet.save(kept.with_suffix(".png"))
+        except Exception as exc:  # an extra to look at: it never costs the part
+            self.log("error", note=f"model output: {type(exc).__name__}: {exc}")
+
     def run(self, deadline: float) -> None:
         def left() -> float:
             return deadline - time.monotonic()
 
+        for folder in (self.model_dir, config.WORK_DIR / "model"):  # an earlier run's model output would mislead
+            for stale in folder.glob(f"{self.case.name}.*") if folder.is_dir() else ():
+                stale.unlink(missing_ok=True)
         if left() < config.MIN_STEP_S:
             return self.log("time guard", note="no time left for this part")
         try:
@@ -174,6 +209,7 @@ class Part:
                     self.log("coder", tag=tag, ok=False, feedback=feedback)
                     continue
                 rep, scores, shots, ious = self.offer(step, tag)
+                self.keep_model(step, scores, shots)
                 if scores and not rep.ok:
                     total = round(scores["total"], 4)
                     if total in totals:
@@ -231,7 +267,8 @@ class Part:
                     self.log("coder", tag=tag, ok=False, feedback=error)
                     again = (code, "The script failed:\n" + error)
                 else:
-                    rep, scores, _, ious = self.offer(step, tag)
+                    rep, scores, shots, ious = self.offer(step, tag)
+                    self.keep_model(step, scores, shots)
                     if rep.ok:
                         return
                     if scores is None:  # not one valid solid
@@ -249,9 +286,11 @@ class Part:
 
 def print_table(rows: list[dict]) -> None:
     cols = ["total", "volume", "surface", "dimensions", "holes"]
-    print(f"\n{'part':<14}{'best':<10}" + "".join(f"{c:>11}" for c in cols) + f"{'seconds':>9}")
+    print(f"\n{'part':<14}{'best':<10}" + "".join(f"{c:>11}" for c in cols) + f"{'seconds':>9}{'model':>8}")
     for r in rows:
-        print(f"{r['part']:<14}{r['best']:<10}" + "".join(f"{r.get(c, 0):>11.3f}" for c in cols) + f"{r['seconds']:>9.1f}")
+        model = r.get("model")  # the model's best total in this run, whatever became the output
+        print(f"{r['part']:<14}{r['best']:<10}" + "".join(f"{r.get(c, 0):>11.3f}" for c in cols) + f"{r['seconds']:>9.1f}"
+              + (f"{model:>8.3f}" if model is not None else ""))
     if rows:
         print(f"{'mean':<24}{sum(r.get('total', 0) for r in rows) / len(rows):>11.3f}   (own proxies, not the hidden scorer)")
 
@@ -283,7 +322,7 @@ def run_all(input_dir: Path, output_dir: Path) -> list[dict]:
     with ThreadPoolExecutor(max_workers=max(1, len(todo))) as pool:
         list(pool.map(lambda part: _run(part, budget_end), todo))
 
-    rows = [{"part": p.case.name, "best": p.best_tag, **p.scores, "seconds": p.seconds} for p in parts]
+    rows = [{"part": p.case.name, "best": p.best_tag, **p.scores, "seconds": p.seconds, "model": p.model_best} for p in parts]
     (config.WORK_DIR / "summary.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print_table(rows)
     return rows
