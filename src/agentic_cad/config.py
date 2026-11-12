@@ -22,3 +22,4 @@ WORK_DIR = Path(tempfile.gettempdir()) / "sphere"  # candidates and logs; only f
 # per part the model's best solid, its script and a picture, also when another solid is the output;
 # not set = "<output dir>_model" beside the output dir, or WORK_DIR/model where that cannot be written
 MODEL_OUT_DIR = os.environ.get("MODEL_OUT_DIR", "")
+EYES = os.environ.get("EYES", "panel")  # loop B checker: "panel" = eyes.py, "grid" = eyes_grid.py

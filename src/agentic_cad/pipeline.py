@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from . import coder, config, eyes, fallback, features, llm, planner, proxies, render, sandbox, select, validator
+from . import coder, config, eyes, eyes_grid, fallback, features, llm, planner, proxies, render, sandbox, select, validator
 from .io import Case, load_cases
 
 
@@ -60,6 +60,7 @@ class Part:
 
     def __init__(self, case: Case, output_dir: Path):
         self.case = case
+        self.eyes_cache = {}  # EYES=grid: reference views, described once
         self.out = output_dir / f"{case.name}.stp"
         self.dir = config.WORK_DIR / case.name
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -228,16 +229,16 @@ class Part:
             for view, img in panels.items():
                 img.save(self.dir / f"{tag}_{view}.png")
             try:
-                verdict = eyes.inspect(checklist, panels, ious, scores, left())  # loop B: visual issues
+                verdict = (eyes_grid.inspect(self.case, shots, left(), cache=self.eyes_cache) if config.EYES == "grid" else eyes.inspect(checklist, panels, ious, scores, left()))  # loop B: visual issues
             except Exception as exc:  # no visual feedback this round; the validator's still counts
                 self.log("error", note=f"eyes: {type(exc).__name__}: {exc}")
                 verdict = {"ok": False, "issues": []}
-            looks_ok = eyes.is_ok(verdict)
+            looks_ok = (eyes_grid if config.EYES == "grid" else eyes).is_ok(verdict)
             self.log("eyes", tag=tag, ok=looks_ok, verdict=verdict)
             if looks_ok and rep.ok:
                 return True
             feedback = "\n".join(([] if rep.ok else ["The validator measured the solid: " + rep.feedback])
-                                 + ([] if looks_ok else [eyes.as_feedback(verdict)]))
+                                 + ([] if looks_ok else [(eyes_grid if config.EYES == "grid" else eyes).as_feedback(verdict)]))
         return False
 
     def _staged(self, sheet: dict, checklist: dict, left) -> None:
