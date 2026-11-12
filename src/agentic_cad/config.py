@@ -8,7 +8,9 @@ OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "")
 TIME_BUDGET_S = float(os.environ.get("TIME_BUDGET_S", 3600))  # whole run, all parts (hard limit 1 h; pipeline keeps 5 % reserve)
 MAX_CODER_ROUNDS = int(os.environ.get("MAX_CODER_ROUNDS", 3))  # loop A: crash / params off
 MAX_EYES_ROUNDS = int(os.environ.get("MAX_EYES_ROUNDS", 2))  # loop B: visual issues
-SCRIPT_TIMEOUT_S = 60  # one generated CadQuery script
+STAGED = os.environ.get("STAGED", "0") == "1"  # coder builds hull, bores, cuts, edges in turn instead of loops A/B
+MAX_STAGE_ROUNDS = int(os.environ.get("MAX_STAGE_ROUNDS", 8))  # coder calls per part with STAGED=1
+SCRIPT_TIMEOUT_S = 60 # one generated CadQuery script
 LLM_TIMEOUT_S = float(os.environ.get("LLM_TIMEOUT_S", 240))  # one LLM call; raise it with THINKING=1
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", 8192))  # reply length cap per call
 THINKING = os.environ.get("THINKING", "0") == "1"  # model reasoning for the coder only; slow, off by default

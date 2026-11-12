@@ -8,7 +8,7 @@ The views are in the part's own X/Y/Z frame: view_0_front looks along +Y (X righ
 Check, in this order:
 1. Handedness: is any feature on the wrong side or is the model mirrored? Use the isometric views and compare left with right.
 2. Missing or extra material: red and blue areas in the difference panels.
-3. Every feature of the checklist: present, in the right place, holes through or blind as planned.
+3. Every feature of the checklist: present, in the right place, holes through or blind as planned. The checklist section "exact" holds the holes (H1, ...) and shafts or bosses (B1, ...) of the original part with their positions; a hole with "seen_through" is a through-hole.
 
 Ignore differences in colour, shading and edge lines. Report only geometric problems that are worth a fix.
 

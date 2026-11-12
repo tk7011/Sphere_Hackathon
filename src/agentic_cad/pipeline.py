@@ -1,4 +1,4 @@
-"""Per-part orchestration: fallback -> planner -> coder/validator (loop A) -> render/proxies/eyes (loop B) -> select."""
+"""Per-part orchestration: fallback -> feature sheet -> planner -> coder/validator (loop A) -> render/proxies/eyes (loop B) -> select."""
 import json
 import threading
 import time
@@ -6,11 +6,32 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import coder, config, eyes, fallback, llm, planner, proxies, render, sandbox, select, validator
+from . import coder, config, eyes, fallback, features, llm, planner, proxies, render, sandbox, select, validator
 from .io import Case, load_cases
 
 
 _OCC = threading.Lock()  # OpenCASCADE (STEP import, meshing) is not thread-safe; LLM calls and sandboxes run in parallel
+
+
+# Staged build (STAGED=1): (name, instruction, start of the findings this stage can fix; () = all). The last entry repeats.
+STAGES = [
+    ("hull", "Build only the outer body, so that the bounding box and the outline in the six axis views match. "
+             "Leave out holes, pockets, fillets and chamfers. The volume is too high at this stage; that is expected.",
+     ("bounding box", "silhouette")),
+    ("bores", "Keep the previous script unchanged and add every cylindrical hole, bore, shaft and boss listed under 'exact' in the checklist.",
+     ("the solid has", "holes of")),
+    ("cuts", "Keep the previous script unchanged and add the remaining pockets, slots and cut-outs.",
+     ("volume", "bounding box", "silhouette")),
+    ("edges", "Keep the previous script unchanged and add the fillets and chamfers.", ("volume",)),
+    ("polish", "Revise the script to fix what the feedback lists.", ()),
+]
+
+
+def measured(rep, ious: dict, only: tuple) -> str:
+    """Validator findings and silhouette overlaps as coder feedback, cut down to what a build stage can fix."""
+    found = [p for p in rep.feedback.split("; ") if p]
+    found += [f"silhouette overlap in {view} is {iou:.2f} (1.00 = same outline)" for view, iou in ious.items()]
+    return "; ".join(p for p in found if not only or p.startswith(only)) or "nothing is off for this stage"
 
 
 def input_masks(case: Case) -> dict:
@@ -102,11 +123,18 @@ class Part:
         if left() < config.MIN_STEP_S:
             return self.log("time guard", note="no time left for this part")
         try:
-            checklist = planner.plan(self.case, left())
-        except Exception as exc:  # the coder still gets brief, facts and views
+            sheet = features.read(self.case)
+        except Exception as exc:  # facts in a form we have not seen: the model gets facts.json as it is
+            self.log("error", note=f"features: {type(exc).__name__}: {exc}")
+            sheet = {"exact": self.case.facts, "measured": {}}
+        try:
+            checklist = planner.plan(self.case, sheet, left())
+        except Exception as exc:  # the coder still gets brief and feature sheet
             self.log("error", note=f"planner: {type(exc).__name__}: {exc}")
-            checklist = {"targets": self.case.targets}
-        self.log("planner", checklist=checklist)
+            checklist = {"targets": self.case.targets, "exact": sheet["exact"]}
+        self.log("planner", checklist=checklist, measured=sheet["measured"])
+        if config.STAGED:
+            return self._staged(sheet, checklist, left)
         code = feedback = None
         for b in range(config.MAX_EYES_ROUNDS + 1):
             good = None  # last attempt of this round that is one valid solid
@@ -115,7 +143,7 @@ class Part:
                     return self.log("time guard", note="part deadline reached")
                 tag = f"b{b}a{a}"
                 try:
-                    code = coder.write(self.case, checklist, code, feedback, left())
+                    code = coder.write(self.case, sheet, checklist, code, feedback, left())
                 except Exception as exc:  # e.g. thinking used up MAX_TOKENS: counts as a failed try
                     self.log("coder", tag=tag, ok=False, note=f"{type(exc).__name__}: {exc}")
                     continue
@@ -147,6 +175,48 @@ class Part:
                 return
             feedback = "\n".join(([] if rep.ok else ["The validator measured the solid: " + rep.feedback])
                                  + ([] if looks_ok else [eyes.as_feedback(verdict)]))
+
+    def _staged(self, sheet: dict, checklist: dict, left) -> None:
+        """Hull first, then one feature group per stage. A stage starts from the best script so far and gets two tries."""
+        base = None  # (code, rep, ious, total) of the best script; the output file may still be the lazy solid
+        again = None  # (code, feedback) for the second try at a stage, after a script that failed or scored no better
+        stage = tries = 0
+        for i in range(config.MAX_STAGE_ROUNDS):
+            if left() < config.MIN_STEP_S:
+                return self.log("time guard", note="part deadline reached")
+            name, instruction, only = STAGES[min(stage, len(STAGES) - 1)]
+            tag = f"s{i}{name}"
+            if again:
+                prev, feedback = again
+            elif base:
+                prev, feedback = base[0], "The validator measured the solid: " + measured(base[1], base[2], only)
+            else:
+                prev = feedback = None
+            again, better = None, False
+            try:
+                code = coder.write(self.case, sheet, checklist, prev, feedback, left(), f"{name}. {instruction}")
+            except Exception as exc:  # e.g. thinking used up MAX_TOKENS: a failed try, the next one asks the same again
+                self.log("coder", tag=tag, ok=False, note=f"{type(exc).__name__}: {exc}")
+            else:
+                step, error = sandbox.run_script(code, self.dir, tag, min(config.SCRIPT_TIMEOUT_S, max(left(), 1)))
+                if error:
+                    self.log("coder", tag=tag, ok=False, feedback=error)
+                    again = (code, "The script failed:\n" + error)
+                else:
+                    rep, scores, _, ious = self.offer(step, tag)
+                    if rep.ok:
+                        return
+                    if scores is None:  # not one valid solid
+                        again = (code, "The validator measured the solid: " + rep.feedback)
+                    elif base is None or scores["total"] > base[3]:
+                        base, better = (code, rep, ious, scores["total"]), True
+                    else:
+                        again = (base[0], "A try at this stage measured: " + measured(rep, ious, only)
+                                 + "\nThat is not better than the previous script. Try this stage again from it.")
+            if better or tries:  # improved, or the second try is used up: next stage, from the best script
+                stage, tries, again = stage + 1, 0, None
+            else:
+                tries = 1
 
 
 def print_table(rows: list[dict]) -> None:

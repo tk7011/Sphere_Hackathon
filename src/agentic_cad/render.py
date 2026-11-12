@@ -38,12 +38,18 @@ def tessellate(shape):
     return verts - (verts.min(0) + verts.max(0)) / 2, np.array(tris)
 
 
+def px_per_mm(view: str, bbox, size: int = SIZE) -> float:
+    """Scale of an input view: its projected facts.json bounding box fills FIT of the image."""
+    right, up, _ = camera(view)
+    corners = np.array(list(itertools.product(*[(0, d) for d in bbox])))
+    return size * FIT / max(np.ptp(corners @ right), np.ptp(corners @ up))
+
+
 def render(mesh, view: str, bbox, size: int = SIZE):
     """Shaded image and silhouette mask, framed like the inputs: by the facts.json bounding box."""
     verts, tris = mesh
     right, up, look = camera(view)
-    corners = np.array(list(itertools.product(*[(0, d) for d in bbox])))
-    scale = size * FIT / max(np.ptp(corners @ right), np.ptp(corners @ up))
+    scale = px_per_mm(view, bbox, size)
     xy = np.stack([size / 2 + (verts @ right) * scale, size / 2 - (verts @ up) * scale], axis=1)[tris]
     tri3 = verts[tris]
     normals = np.cross(tri3[:, 1] - tri3[:, 0], tri3[:, 2] - tri3[:, 0])

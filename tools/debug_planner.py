@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from agentic_cad import llm, planner
+from agentic_cad import features, llm, planner
 from agentic_cad.io import load_cases
 
 if __name__ == "__main__":
@@ -26,4 +26,4 @@ if __name__ == "__main__":
         return text
 
     llm.chat = traced  # chat_json looks chat up at call time, so the planner's calls go through here
-    print("--- parsed checklist:\n" + json.dumps(planner.plan(case, timeout=600), indent=1)[:3000])
+    print("--- parsed checklist:\n" + json.dumps(planner.plan(case, features.read(case), timeout=600), indent=1)[:3000])

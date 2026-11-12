@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agentic_cad import coder, config, llm, pipeline, sandbox, validator
+from agentic_cad import coder, config, features, llm, pipeline, sandbox, validator
 from conftest import BUSHING_SCRIPT, INPUTS
 
 
@@ -71,13 +71,40 @@ def test_loops_a_and_b_end_in_the_correct_part(one_case, monkeypatch):
     assert [e["stage"] for e in events] == ["candidate", "planner", "coder", "candidate", "candidate", "eyes",
                                             "candidate", "eyes"]
     assert events[1]["checklist"]["targets"]["volume_mm3"] == 177662.6  # copied from facts.json, not the model
+    assert events[1]["checklist"]["exact"]["cylindrical_holes_and_bores"][0]["id"] == "H1"  # the sheet, written by code
+    planner_call = [parts for stage, parts in calls if stage == "planner"][0]
+    assert "# Feature sheet" in planner_call[0] and '"seen_through": "view_3_right"' in planner_call[0]
     coder_calls = [parts for stage, parts in calls if stage == "coder"]
     assert len(coder_calls[0]) == 1  # first attempt: no previous script
+    assert '"id": "H1"' in coder_calls[0][0] and "facts.json" not in coder_calls[0][0]
+    assert "# Measured from the views" in coder_calls[0][0] and '"revolved_about": "X"' in coder_calls[0][0]
     assert "The script failed" in coder_calls[1][1]
     assert "volume is" in coder_calls[2][1] and "must be 177662.60" in coder_calls[2][1]
     assert "add the flange" in coder_calls[3][1] and no_flange in coder_calls[3][1]
     eyes_call = [parts for stage, parts in calls if stage == "eyes"][0]
     assert sum(isinstance(p, dict) for p in eyes_call) == 8  # one panel per view
+
+
+def test_staged_build_retries_a_stage_from_the_best_script(one_case, monkeypatch):
+    monkeypatch.setattr(config, "STAGED", True)
+    good, too_small = BUSHING_SCRIPT.replace("OUTER", "127.0"), BUSHING_SCRIPT.replace("OUTER", "100.0")
+    no_flange = good.replace("sleeve.union(flange)", "sleeve")
+    calls = fake_vlm(monkeypatch, eyes_replies=[], coder_replies=[
+        "import cadquery as cq\nresult = cq.Workplane().box(1, 1, 1).fillet(9)\n",  # hull: crashes
+        no_flange,  # hull, second try: valid, becomes the script to build on
+        too_small,  # bores: valid but scores lower
+        good])  # bores, second try: matches facts.json, done
+    rows = pipeline.run_all(*one_case)
+
+    assert rows[0]["best"] == "s3bores" and rows[0]["total"] > 0.97, rows
+    events = [e for e in log(config.WORK_DIR) if e["stage"] not in ("lazy", "planner")]
+    assert [e.get("tag") for e in events] == ["fallback", "s0hull", "s1hull", "s2bores", "s3bores"]
+    hull, hull2, bores, bores2 = [parts for stage, parts in calls if stage == "coder"]
+    assert len(hull) == 2 and hull[1].startswith("# Build stage: hull.")
+    assert "The script failed" in hull2[1]
+    assert no_flange in bores[1] and bores[2].startswith("# Build stage: bores.")
+    assert "volume is" not in bores[1]  # the bores stage sees hole findings only
+    assert no_flange in bores2[1] and too_small not in bores2[1] and "not better than the previous script" in bores2[1]
 
 
 def test_a_worse_candidate_never_replaces_the_output(one_case, monkeypatch):
@@ -129,6 +156,16 @@ def test_failed_planner_coder_and_eyes_replies_do_not_end_the_part(one_case, mon
     assert rows[0]["best"] == "b0a1", rows  # b0a0 was the cut-off reply
     notes = [e["note"] for e in log(config.WORK_DIR) if e["stage"] == "error"]
     assert [n.split(":")[0] for n in notes] == ["planner", "eyes"], notes
+    plan = next(e for e in log(config.WORK_DIR) if e["stage"] == "planner")["checklist"]
+    assert plan["exact"]["coaxial"][0]["axis"] == "X"  # without a plan the coder still gets the sheet
+
+
+def test_unreadable_features_fall_back_to_the_raw_facts(one_case, monkeypatch):
+    monkeypatch.setattr(features, "read", lambda case: 1 / 0)
+    calls = fake_vlm(monkeypatch, coder_replies=[BUSHING_SCRIPT.replace("OUTER", "127.0")], eyes_replies=[{"ok": True}])
+    rows = pipeline.run_all(*one_case)
+    assert rows[0]["best"] == "b0a0", rows
+    assert '"centres": [[10.8, 66.04, 66.04]]' in calls[0][1][0]  # the planner got facts.json as it is
 
 
 def test_llm_failure_keeps_the_fallback(one_case, monkeypatch):

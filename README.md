@@ -39,12 +39,14 @@ account).
 Our agent (Build Spec v2): design brief + `facts.json` + 8 views in, one STEP solid out.
 
 ```
-fallback box -> planner (VLM, JSON checklist) -> coder (VLM, CadQuery script) -> validator (measured vs facts.json)
+fallback box -> feature sheet (code: facts.json + silhouettes) -> planner (VLM, JSON checklist) -> coder (VLM, CadQuery script) -> validator (measured vs facts.json)
              -> render (same 8 cameras) -> proxies (own score estimate) -> eyes (VLM, visual check) -> select + save
 ```
 
 - Loop A: the script crashed or the measurements are off -> back to the coder with the exact deltas (max `MAX_CODER_ROUNDS`).
 - Loop B: the eyes found visual issues -> back to the coder with "fix only these" (max `MAX_EYES_ROUNDS`).
+- `STAGED=1` replaces loops A and B with a staged build: hull, bores, cuts, edges, polish. Each stage starts from the
+  best script so far and gets two tries (max `MAX_STAGE_ROUNDS` coder calls). Off by default; not yet run against a model.
 - A valid `.stp` is on disk for every part from the first second (bounding box); it is only replaced by a
   candidate with a higher proxy score.
 
@@ -52,7 +54,7 @@ fallback box -> planner (VLM, JSON checklist) -> coder (VLM, CadQuery script) ->
 | --- | --- |
 | `scripts/main.py` | entrypoint, calls `agentic_cad.pipeline.run_all()` |
 | `src/agentic_cad/pipeline.py` | per-part orchestration, time guard, logging |
-| `src/agentic_cad/{fallback,planner,coder,sandbox,validator,render,proxies,eyes,select}.py` | one file per stage |
+| `src/agentic_cad/{fallback,features,planner,coder,sandbox,validator,render,proxies,eyes,select}.py` | one file per stage |
 | `src/agentic_cad/prompts/`, `examples/` | VLM prompts and the CadQuery examples shown to the coder |
 | `src/agentic_cad/config.py` | all settings; env vars override |
 | `tools/eval_local.py` | score the `.stp` files in `artifacts/outputs` with our own proxies |
