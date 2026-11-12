@@ -189,6 +189,11 @@ def main():
             code_path, case_dir, out_step, png = sys.argv[2:6]
             import cadquery as cq
             ns = {"__name__": "__cad__"}
+            import skills  # preloaded helpers: cyl, safe_*, polar_array, facts_holes, ...
+            from facts_tools import parse_facts
+            skills._SPEC = parse_facts(Path(case_dir) / "facts.json")
+            skills.SKIPPED.clear()
+            ns.update({k: getattr(skills, k) for k in skills.__all__})
             if len(sys.argv) > 6:  # hull chain: the visual hull is predefined as `hull`
                 from eval_tool import load_step, to_facts_frame
                 ns["hull"] = to_facts_frame(load_step(sys.argv[6]))
@@ -211,6 +216,11 @@ def main():
         else:
             raise SystemExit(f"unknown mode {mode}")
         score, rank, metrics, fb = _score(step, case_dir, png)
+        if mode == "exec":
+            import skills
+            if skills.SKIPPED:
+                notes = list(dict.fromkeys(skills.SKIPPED))[:15]
+                fb += "\n\nSkill operations that were SKIPPED (fix or model these yourself):\n- " + "\n- ".join(notes)
         out = {"ok": True, "score": score, "rank": rank, "metrics": metrics, "feedback": fb}
     except BaseException as e:  # noqa: BLE001  report everything, including SystemExit from the code
         tb = traceback.format_exc()

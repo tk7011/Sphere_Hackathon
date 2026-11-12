@@ -46,7 +46,14 @@ GOOD_ENOUGH = float(os.environ.get("LLM_GOOD_ENOUGH", "0.97"))
 # Independent chains per case, run in parallel; the best result per case wins.
 #   scratch: the model builds the part from nothing
 #   hull:    the model starts from the lazy coder's visual hull (predefined as `hull`)
+#   Repeat a kind for more independent tries; repeats are told to take a different construction
+#   strategy, so they explore instead of duplicating (e.g. "scratch,hull,scratch,hull").
 CHAINS = [c.strip() for c in os.environ.get("LLM_CHAINS", "scratch,hull").split(",") if c.strip()]
+
+VARIANT_HINT = """\n\nDIVERSITY: other attempts at this part are running in parallel. Deliberately choose a
+DIFFERENT construction strategy from the most obvious one (e.g. revolve a profile instead of stacking
+primitives, sketch the side profile and extrude instead of boolean boxes, build from the cross-section
+seen in another view). Same rules and sources of truth apply."""
 
 VIEW_CAMERAS = {
     "view_0_front": "looking along +Y: X to the right, Z up",
@@ -98,8 +105,16 @@ If volume or area is off, the cause is a wrong or missing FEATURE: find it in th
 model it correctly. A part that matches the totals with misplaced material scores worse than an honest
 part, because the real score measures 3D overlap with the true part, not totals.
 
+{skills}
 Reply format: a short plan (features with dimensions, max ~15 lines), then exactly ONE ```python
 block containing the complete script. On repair turns, say what was wrong, then the full fixed script."""
+
+
+try:
+    from skills import SKILLS_DOC as _SKILLS_DOC
+except Exception:  # noqa: BLE001
+    _SKILLS_DOC = ""
+SYSTEM = SYSTEM.replace("{skills}", _SKILLS_DOC if os.environ.get("LLM_SKILLS", "1") != "0" else "")
 
 
 def _img_url(path, max_px=IMG_PX):
@@ -194,15 +209,17 @@ def score_step(step_path, case_dir, timeout=120):
     return res.get("rank", res.get("score", 0.0)) if res.get("ok") else 0.0
 
 
-def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scratch"):
+def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scratch", variant=1):
     """Run the generate/execute/score/repair loop for one chain.
     Returns (best_score, best_step_path or None)."""
     from openai import OpenAI
     case_dir, work_dir = Path(case_dir).resolve(), Path(work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     client = client or OpenAI(timeout=LLM_TIMEOUT_S, max_retries=4)
-    name = f"{case_dir.name}[{chain}]"
+    name = f"{case_dir.name}[{chain}{variant if variant > 1 else ''}]"
     messages = [{"role": "system", "content": SYSTEM}, first_message(case_dir)]
+    if variant > 1:
+        messages[1]["content"].append({"type": "text", "text": VARIANT_HINT})
     best = (0.0, None)
     seed = []  # extra sandbox arg: the hull STEP, for the hull chain
 
@@ -355,7 +372,12 @@ def run_all(case_dirs, work_root, deadline, log=print, results=None):
     if not MODEL:
         log("OPENAI_MODEL not set: skipping the LLM coder")
         return results
-    jobs = [(Path(c), chain) for c in case_dirs for chain in CHAINS]
+    jobs = []  # (case, chain kind, variant number among chains of that kind)
+    for c in case_dirs:
+        seen = {}
+        for chain in CHAINS:
+            seen[chain] = seen.get(chain, 0) + 1
+            jobs.append((Path(c), chain, seen[chain]))
     workers = int(os.environ.get("LLM_PARALLEL", str(max(1, len(jobs)))))
     log(f"LLM coder: {len(case_dirs)} cases x chains {CHAINS} = {len(jobs)} jobs, "
         f"{MAX_ITERS} iterations each, model {MODEL}"
@@ -370,7 +392,7 @@ def run_all(case_dirs, work_root, deadline, log=print, results=None):
             except Exception as e:  # noqa: BLE001
                 log(f"{name}[{chain}]: chain crashed: {type(e).__name__}: {e}")
                 return
-            log(f"{name}[{chain}]: finished, best {score:.3f}")
+            log(f"{name}[{chain}]: finished, best rank {score:.3f}")
             with lock:
                 if step and score > results.get(name, (0.0, None))[0]:
                     results[name] = (score, step)
@@ -378,9 +400,10 @@ def run_all(case_dirs, work_root, deadline, log=print, results=None):
 
     pool = ThreadPoolExecutor(max_workers=workers)
     futs = []
-    for case, chain in jobs:
-        f = pool.submit(solve_case, case, work_root / case.name / chain, deadline, None, log, chain)
-        f.add_done_callback(on_done(case.name, chain))
+    for case, chain, variant in jobs:
+        tag = f"{chain}{variant if variant > 1 else ''}"
+        f = pool.submit(solve_case, case, work_root / case.name / tag, deadline, None, log, chain, variant)
+        f.add_done_callback(on_done(case.name, tag))
         futs.append(f)
     try:  # poll so Ctrl+C reaches the main thread (it is swallowed while blocked on Windows)
         while not all(f.done() for f in futs):
