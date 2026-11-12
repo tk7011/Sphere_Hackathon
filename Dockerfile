@@ -37,6 +37,7 @@ ENV OPENAI_BASE_URL=https://api.anthropic.com/v1/ \
     LLM_ESCALATE_MODEL=claude-opus-5-5 \
     LLM_ESCALATE_MAX=1 \
     LLM_CHAINS=scratch,hull \
-    LLM_MAX_ITERS=5
+    LLM_MAX_ITERS=5 \
+    LLM_MAX_TOKENS=32000
 
 CMD ["python", "scripts/main.py"]
