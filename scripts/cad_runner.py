@@ -140,17 +140,22 @@ def _score(step_path, case_dir, png_path):
     # and area score 0 until within 20 %, so progress from 67 % to 30 % off is invisible. `rank`
     # adds a small continuous term so the loop and main.py can still tell better from worse.
     vol_r, area_r = shape.Volume() / spec["volume"], shape.Area() / spec["area"]
-    smooth = float(np.mean([max(0.0, 1 - abs(vol_r - 1)), max(0.0, 1 - abs(area_r - 1)),
-                            r.get("V4_iou_estimate", 0.0), r.get("S2_contour", 0.0),
-                            r.get("V3_silhouette_iou", 0.0)]))
+    # Totals get a small weight: they can be matched with misplaced material (seen on test_case_6).
+    # Where-the-material-is signals (silhouettes, contours, IoU estimate) dominate.
+    smooth = float(np.average(
+        [max(0.0, 1 - abs(vol_r - 1)), max(0.0, 1 - abs(area_r - 1)),
+         r.get("V4_iou_estimate", 0.0), r.get("S2_contour", 0.0), r.get("V3_silhouette_iou", 0.0)],
+        weights=[0.5, 0.5, 1.0, 1.5, 1.5]))
     rank = (score + 0.05 * smooth) if r.get("valid", 0.0) else 0.0
     cliff = []
     for label, ratio, what in (("VOLUME", vol_r, "material"), ("SURFACE AREA", area_r, "surface")):
         if abs(ratio - 1) > 0.2:
             cliff.append(f"{label} is {abs(ratio - 1) * 100:.0f}% too {'HIGH' if ratio > 1 else 'LOW'} "
-                         f"(ours/target = {ratio:.2f}). This metric scores 0 until within 20%: "
-                         + {("material", True): "remove the extra material: BLUE regions, and hidden "
-                            "cavities, hollows, shells or pockets the brief describes that you left solid.",
+                         f"(ours/target = {ratio:.2f}); it scores 0 until within 20%. Do NOT tune a "
+                         f"dimension or add hidden cavities to match the total: a wrong or missing "
+                         f"FEATURE is the cause. "
+                         + {("material", True): "look for extra material: BLUE regions, and pockets, recesses "
+                            "or bores the brief describes that you have not cut yet.",
                             ("material", False): "add the missing material (RED regions).",
                             ("surface", True): "too much surface: extra or oversized features, ribs, or "
                             "needlessly fragmented geometry.",
