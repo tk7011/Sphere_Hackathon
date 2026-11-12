@@ -2,10 +2,12 @@
 
 Runs in its own process (OpenCASCADE is not thread safe and generated code can hang or crash).
 
-    python cad_runner.py exec  <code.py>  <case_dir> <out.stp> <overlay.png>
+    python cad_runner.py exec  <code.py>  <case_dir> <out.stp> <overlay.png> [<seed_hull.stp>]
     python cad_runner.py score <in.stp>   <case_dir> <overlay.png>
+    python cad_runner.py hull  <case_dir> <out.stp>  <overlay.png>   (visual-hull seed, scored)
 
-Prints one JSON line: {"ok": bool, "score": float, "metrics": {...}, "feedback": str, "error": str}
+Prints one JSON line: {"ok": bool, "score": float (harshest), "rank": float (harshest + 0.05*smooth),
+                      "metrics": {...}, "feedback": str, "error": str}
 """
 import json
 import sys
@@ -132,11 +134,36 @@ def _score(step_path, case_dir, png_path):
     score, picked = harshest_score(r)
     ious = _overlay(step_path, case_dir, png_path)
     spec = parse_facts(Path(case_dir) / "facts.json")
-    fb = _feedback(load_step(str(step_path)), r, spec, ious)
+    shape = load_step(str(step_path))
+    fb = _feedback(shape, r, spec, ious)
+    # Smooth tie-breaker: "harshest" (r=0.95 with the official leaderboard) has cliffs, e.g. volume
+    # and area score 0 until within 20 %, so progress from 67 % to 30 % off is invisible. `rank`
+    # adds a small continuous term so the loop and main.py can still tell better from worse.
+    vol_r, area_r = shape.Volume() / spec["volume"], shape.Area() / spec["area"]
+    smooth = float(np.mean([max(0.0, 1 - abs(vol_r - 1)), max(0.0, 1 - abs(area_r - 1)),
+                            r.get("V4_iou_estimate", 0.0), r.get("S2_contour", 0.0),
+                            r.get("V3_silhouette_iou", 0.0)]))
+    rank = (score + 0.05 * smooth) if r.get("valid", 0.0) else 0.0
+    cliff = []
+    for label, ratio, what in (("VOLUME", vol_r, "material"), ("SURFACE AREA", area_r, "surface")):
+        if abs(ratio - 1) > 0.2:
+            cliff.append(f"{label} is {abs(ratio - 1) * 100:.0f}% too {'HIGH' if ratio > 1 else 'LOW'} "
+                         f"(ours/target = {ratio:.2f}). This metric scores 0 until within 20%: "
+                         + {("material", True): "remove the extra material: BLUE regions, and hidden "
+                            "cavities, hollows, shells or pockets the brief describes that you left solid.",
+                            ("material", False): "add the missing material (RED regions).",
+                            ("surface", True): "too much surface: extra or oversized features, ribs, or "
+                            "needlessly fragmented geometry.",
+                            ("surface", False): "missing surface: usually internal cavities, pockets, "
+                            "ribs, fins or holes the brief describes but you did not model (cutting a "
+                            "cavity lowers volume AND raises area)."}[(what, ratio > 1)])
+    if cliff:
+        fb = "TOP PRIORITY:\n- " + "\n- ".join(cliff) + "\n\n" + fb
     metrics = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()}
+    metrics["rank"] = round(rank, 4)
     if r.get("valid", 1.0) == 0.0:
         from eval_tool import mesh_of, to_facts_frame
-        shp = load_step(str(step_path))
+        shp = shape
         watertight = mesh_of(to_facts_frame(shp)).is_watertight
         fb += ("\n\n*** SCORE IS 0 BECAUSE THE PART IS INVALID, NOT BECAUSE OF ITS SHAPE ***\n"
                f"solids={len(shp.Solids())} (must be 1), BRep isValid={shp.isValid()}, "
@@ -147,7 +174,7 @@ def _score(step_path, case_dir, png_path):
                "remove or shrink the fillets that break validity (check shape.isValid() after each "
                "fillet in your try/except and revert if False), and union all bodies into one solid.")
     fb += f"\nproxy score {score:.3f}; weakest metric per family: {picked}"
-    return score, metrics, fb
+    return score, rank, metrics, fb
 
 
 def main():
@@ -157,18 +184,29 @@ def main():
             code_path, case_dir, out_step, png = sys.argv[2:6]
             import cadquery as cq
             ns = {"__name__": "__cad__"}
+            if len(sys.argv) > 6:  # hull chain: the visual hull is predefined as `hull`
+                from eval_tool import load_step, to_facts_frame
+                ns["hull"] = to_facts_frame(load_step(sys.argv[6]))
             exec(compile(Path(code_path).read_text(), "generated.py", "exec"), ns)
             if "result" not in ns:
                 raise NameError("the script must assign the final solid to a variable named `result`")
             shape = _to_single_solid(ns["result"])
             cq.exporters.export(cq.Workplane().add(shape), out_step, exportType="STEP")
             step = out_step
+        elif mode == "hull":
+            case_dir, out_step, png = sys.argv[2:5]
+            from lazy_coder import candidates, export_step
+            pick = next((shp for label, shp in candidates(case_dir) if label.startswith("hull")), None)
+            if pick is None:
+                raise ValueError("no usable visual hull for this case")
+            export_step(pick, out_step)
+            step = out_step
         elif mode == "score":
             step, case_dir, png = sys.argv[2:5]
         else:
             raise SystemExit(f"unknown mode {mode}")
-        score, metrics, fb = _score(step, case_dir, png)
-        out = {"ok": True, "score": score, "metrics": metrics, "feedback": fb}
+        score, rank, metrics, fb = _score(step, case_dir, png)
+        out = {"ok": True, "score": score, "rank": rank, "metrics": metrics, "feedback": fb}
     except BaseException as e:  # noqa: BLE001  report everything, including SystemExit from the code
         tb = traceback.format_exc()
         out = {"ok": False, "score": 0.0, "error": f"{type(e).__name__}: {e}\n{tb[-2500:]}"}
