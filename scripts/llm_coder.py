@@ -151,8 +151,8 @@ def _img(path, max_px=IMG_PX):
 def first_message(case_dir):
     case_dir = Path(case_dir)
     parts = [{"type": "text", "text": "Build this part.\n\n# description.md\n"
-              + (case_dir / "description.md").read_text()
-              + "\n\n# facts.json\n" + (case_dir / "facts.json").read_text()
+              + (case_dir / "description.md").read_text(encoding="utf-8")
+              + "\n\n# facts.json\n" + (case_dir / "facts.json").read_text(encoding="utf-8")
               + "\n\n# Views (orthographic, part frame)"}]
     for p in sorted((case_dir / "images").glob("view_*.png")):
         parts.append({"type": "text", "text": f"{p.stem}: {VIEW_CAMERAS.get(p.stem, '')}"})
@@ -168,7 +168,7 @@ def first_message(case_dir):
 def _targets_scalars(code, case_dir):
     """Name the facts.json totals (volume, area) whose value appears in the code, else ''."""
     try:
-        facts = json.loads((Path(case_dir) / "facts.json").read_text())
+        facts = json.loads((Path(case_dir) / "facts.json").read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return ""
     found = []
@@ -347,7 +347,7 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
         code_path = work_dir / f"iter{it}.py"
         step_path = work_dir / f"iter{it}.stp"
         png_path = work_dir / f"iter{it}_overlay.png"
-        code_path.write_text(code)
+        code_path.write_text(code, encoding="utf-8")
         exec_budget = max(10, min(EXEC_TIMEOUT_S, deadline - time.time() - 10))
         res = run_sandbox(["exec", code_path, case_dir, step_path, png_path, *seed], exec_budget)
 

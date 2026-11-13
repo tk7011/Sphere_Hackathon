@@ -60,7 +60,7 @@ def main(inputs_dir, outputs_dir):
                      **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()}})
     if rows:
         keys = sorted({k for r in rows for k in r}, key=lambda k: (k not in ("case", "harshest", "combined"), k))
-        with open("scores.csv", "w", newline="") as f:
+        with open("scores.csv", "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=keys)
             w.writeheader()
             w.writerows(rows)

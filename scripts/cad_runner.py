@@ -293,7 +293,7 @@ def main():
             if len(sys.argv) > 6:  # hull chain: the visual hull is predefined as `hull`
                 from eval_tool import load_step, to_facts_frame
                 ns["hull"] = to_facts_frame(load_step(sys.argv[6]))
-            exec(compile(Path(code_path).read_text(), "generated.py", "exec"), ns)
+            exec(compile(Path(code_path).read_text(encoding="utf-8"), "generated.py", "exec"), ns)
             if "result" not in ns:
                 raise NameError("the script must assign the final solid to a variable named `result`")
             shape = _to_single_solid(ns["result"])

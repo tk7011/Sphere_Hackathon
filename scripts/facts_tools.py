@@ -48,7 +48,7 @@ def _parse_cylinders(groups):
 
 
 def parse_facts(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     bb = raw["bounding_box_mm"]
     return {
