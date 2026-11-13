@@ -407,7 +407,9 @@ def solve_case(case_dir, work_dir, deadline, client=None, log=print, chain="scra
                "Your script ran. Comparison with the target (facts.json + views):\n" + res["feedback"]
                + f"\nBest rank so far: {best[0]:.3f} (rank = proxy score + small bonus for being closer)."
                "\n\nThe image shows the 6 axis-view silhouettes overlaid: GREY = both, RED = target "
-               "material you are missing, BLUE = material you have that the target does not. "
+               "material you are missing, BLUE = material you have that the target does not. GREEN grid lines "
+               "are mm in the part frame (bbox min corner at 0, labelled on the edges; same frame as facts.json), "
+               "so you can read off where each RED/BLUE region is. "
                "Fix the largest discrepancies first (volume, missing/extra regions, through-holes). "
                "Return the complete corrected script."}]
         if png_path.is_file():
