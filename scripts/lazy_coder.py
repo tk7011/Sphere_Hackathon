@@ -59,9 +59,9 @@ def _to_3d(pts, shape_hw, bbox, u, v):
     return out
 
 
-def _prism(mask, bbox, u, v, ax):
+def _prism(mask, bbox, u, v, ax, eps_px=1.5):
     solids = []
-    for outer, holes in _contours(mask):
+    for outer, holes in _contours(mask, eps_px):
         ow = cq.Wire.makePolygon(_to_3d(outer, mask.shape, bbox, u, v), close=True)
         iws = [cq.Wire.makePolygon(_to_3d(h, mask.shape, bbox, u, v), close=True) for h in holes]
         face = cq.Face.makeFromWires(ow, iws)
@@ -102,17 +102,136 @@ def _usable(shape):
         return None
 
 
-def visual_hull(case_dir, spec):
+def visual_hull(case_dir, spec, eps_px=1.5):
     views = case_views(str(case_dir))
     hull = None
     for name, (u, v, ax) in PRISMS.items():
         if name not in views:
             continue
-        prism = _prism(image_mask(views[name]), spec["bbox"], u, v, ax)
+        prism = _prism(image_mask(views[name]), spec["bbox"], u, v, ax, eps_px)
         if prism is None:
             continue
         hull = prism if hull is None else hull.intersect(prism)
     return hull
+
+
+
+# ---------- isometric carving ----------
+ISO_NAMES = ("iso1", "iso2")
+
+
+def _iso_basis(name):
+    from eval_tool import FIXED_VIEWS
+    u = np.array(FIXED_VIEWS[name]["u"], float); u /= np.linalg.norm(u)
+    v = np.array(FIXED_VIEWS[name]["v"], float); v /= np.linalg.norm(v)
+    return u, v, np.cross(u, v)  # third axis points toward the viewer
+
+
+def _iso_prism(hull, img, name, eps_px=1.5, margin=5.0):
+    """Prism of one iso silhouette along its view direction, registered on `hull`.
+    The iso image's horizontal axis (x+y, or -x-y) depends only on x and y, so its extent is fixed
+    by the top silhouette, which the hull reproduces exactly: the image width gives the scale.
+    Only the vertical offset is searched: the silhouette must fit inside the hull's projection."""
+    from eval_tool import FIXED_VIEWS, project_mask, mesh_of
+    u, v, w = _iso_basis(name)
+    mesh = mesh_of(hull)
+    pu, pv = mesh.vertices @ u, mesh.vertices @ v
+    umin, umax, vmax = pu.min(), pu.max(), pv.max()
+    s = (img.shape[1] - 1) / (umax - umin)
+    hm = project_mask(mesh, FIXED_VIEWS[name], px_per_mm=s)
+    if hm is None:
+        return None
+    H, W = hm.shape
+    h, wd = img.shape[0], min(img.shape[1], W - 1)
+    best = (-1.0, 0)
+    for dv in range(0, max(1, H - h + 1)):
+        sub = hm[dv:dv + h, 1:1 + wd]
+        if sub.shape[0] < h:
+            break
+        inside = (img[:, :wd] & sub).sum() / max(img[:, :wd].sum(), 1)
+        if inside > best[0]:
+            best = (inside, dv)
+    contain, dv = best
+    if contain < 0.97:  # silhouette does not fit inside the hull: registration not trusted
+        return None
+    t = mesh.vertices @ w
+    t0, length = t.min() - margin, (t.max() - t.min()) + 2 * margin
+
+    def to3d(pts):
+        return [cq.Vector(*((x / s + umin) * u + (vmax - (y + dv) / s) * v + t0 * w)) for x, y in pts]
+
+    solids = []
+    for outer, holes in _contours(img, eps_px):
+        try:
+            face = cq.Face.makeFromWires(cq.Wire.makePolygon(to3d(outer), close=True),
+                                         [cq.Wire.makePolygon(to3d(hh), close=True) for hh in holes])
+            solids.append(cq.Solid.extrudeLinear(face, cq.Vector(*(w * length))))
+        except Exception:
+            continue
+    if not solids:
+        return None
+    p = solids[0]
+    for o in solids[1:]:
+        p = p.fuse(o)
+    return p
+
+
+def iso_carve(hull, case_dir, eps_px=1.5):
+    """Intersect the visual hull with the prisms of the two isometric silhouettes."""
+    views = case_views(str(case_dir))
+    out = hull
+    for name in ISO_NAMES:
+        if name not in views:
+            continue
+        try:
+            prism = _iso_prism(out, image_mask(views[name]), name, eps_px)
+            if prism is not None:
+                carved = _usable(out.intersect(prism))
+                if carved is not None:
+                    out = carved
+        except Exception:
+            continue
+    return out
+
+
+def _survives_step(shape):
+    """True if the shape is still one valid solid after a STEP export and re-import, which is
+    how every scorer reads it. Pixel-traced faces can pass in memory and fail after the round trip
+    (OCP 7.9: test_case_7's hull scored 0 this way)."""
+    import tempfile
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "rt.stp"
+            export_step(shape, p)
+            back = cq.importers.importStep(str(p)).val()
+            return len(back.Solids()) == 1 and back.isValid()
+    except Exception:
+        return False
+
+
+def _hull_candidates(case_dir, spec, eps_px):
+    """[(label, shape)] built from the silhouettes at one polygon tolerance."""
+    out = []
+    hull = _usable(visual_hull(case_dir, spec, eps_px))
+    if hull is None:
+        return out
+    bases = []
+    try:
+        iso = _usable(iso_carve(hull, case_dir, eps_px))
+        if iso is not None and iso.Volume() < hull.Volume() * 0.999:
+            bases.append(("hull iso", iso))
+    except Exception:
+        pass
+    bases.append(("hull", hull))
+    for label, base in bases:
+        try:
+            holed = _usable(cut_holes(base, spec)[0])
+            if holed is not None:
+                out.append((f"{label} + facts holes", holed))
+        except Exception:
+            pass
+        out.append((label, base))
+    return out
 
 
 def candidates(case_dir):
@@ -120,19 +239,20 @@ def candidates(case_dir):
     case_dir = Path(case_dir)
     spec = parse_facts(case_dir / "facts.json")
     out = []
-    hull = None
-    try:
-        hull = _usable(visual_hull(case_dir, spec))
-    except Exception:
-        pass
-    if hull is not None:
+    # Coarser polygons only if the fine ones break on export; stop once a holed candidate survives.
+    # Holed candidates first: the LLM hull chain seeds from the first label starting with "hull".
+    holed, plain = [], []
+    for eps in (1.5, 4.0, 6.0):
         try:
-            holed = _usable(cut_holes(hull, spec)[0])
-            if holed is not None:
-                out.append(("hull + facts holes", holed))
+            found = [(lab, shp) for lab, shp in _hull_candidates(case_dir, spec, eps) if _survives_step(shp)]
         except Exception:
-            pass
-        out.append(("hull", hull))
+            found = []
+        found = [(lab if eps == 1.5 else f"{lab} (eps {eps:g})", shp) for lab, shp in found]
+        holed += [c for c in found if "facts holes" in c[0]]
+        plain += [c for c in found if "facts holes" not in c[0]]
+        if any("facts holes" in lab for lab, _ in found):
+            break
+    out += holed + plain
     if spec["bosses"]:
         try:
             built = _usable(build_from_facts(spec)[0])
