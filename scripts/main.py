@@ -39,7 +39,7 @@ def load_test_cases(input_dir: Path) -> list[TestCase]:
         test_cases.append(TestCase(
             name=case_dir.name,
             path=case_dir,
-            description=(case_dir / "description.md").read_text(),
+            description=(case_dir / "description.md").read_text(encoding="utf-8"),
             views=sorted((case_dir / "images").glob("view_*.png")),
             context=context if context.is_file() else None,
         ))
