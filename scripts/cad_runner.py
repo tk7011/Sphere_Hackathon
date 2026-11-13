@@ -57,6 +57,56 @@ def _to_single_solid(obj):
     return shape
 
 
+
+AXIS_NAMES = "XYZ"
+TEXT_VIEWS = ("front", "top", "right")  # one per axis: the other three are mirror images
+
+
+def _axis_map(vec, extent, ppm, image_up):
+    """(axis name, function pixel -> mm in the part frame) for one image direction.
+    Masks are cropped to the part's extent: column 0 is the minimum along `u`, row 0 the maximum
+    along `v` (image up)."""
+    a = int(np.argmax(np.abs(vec)))
+    sign = np.sign(vec[a])
+    L = extent[a]
+    if not image_up:   # columns: pixel 0 at the low end of +u
+        f = (lambda px: px / ppm) if sign > 0 else (lambda px: L - px / ppm)
+    else:              # rows: pixel 0 at the high end of +v
+        f = (lambda px: L - px / ppm) if sign > 0 else (lambda px: px / ppm)
+    return AXIS_NAMES[a], f
+
+
+def _nice_step(length_mm, target_lines=8):
+    raw = length_mm / target_lines
+    for st in (1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500):
+        if st >= raw:
+            return st
+    return 1000
+
+
+def _regions(mask, name, ppm, bbox, kind, min_frac):
+    """Largest connected regions of `mask` as text with mm ranges in the part frame."""
+    from scipy import ndimage
+    from eval_tool import FIXED_VIEWS
+    u = np.array(FIXED_VIEWS[name]["u"], float); v = np.array(FIXED_VIEWS[name]["v"], float)
+    an_u, fu = _axis_map(u, bbox, ppm, False)
+    an_v, fv = _axis_map(v, bbox, ppm, True)
+    lab, n = ndimage.label(mask)
+    if n == 0:
+        return []
+    sizes = ndimage.sum(mask, lab, range(1, n + 1))
+    out = []
+    for i in np.argsort(sizes)[::-1][:3]:
+        if sizes[i] < min_frac:
+            break
+        ys, xs = np.where(lab == i + 1)
+        u0, u1 = sorted((max(0.0, fu(xs.min())), max(0.0, fu(xs.max() + 1))))
+        v0, v1 = sorted((max(0.0, fv(ys.min())), max(0.0, fv(ys.max() + 1))))
+        out.append(f"{kind} {an_u} {u0:.0f}-{u1:.0f}, {an_v} {v0:.0f}-{v1:.0f} mm "
+                   f"(~{sizes[i] / ppm ** 2:.0f} mm2)")
+    return out
+
+
 def _overlay(step_path, case_dir, png_path):
     """Target silhouette vs ours for the 6 axis views: grey both, red target only, blue ours only."""
     from PIL import Image, ImageDraw
@@ -66,7 +116,7 @@ def _overlay(step_path, case_dir, png_path):
     spec = parse_facts(Path(case_dir) / "facts.json")
     mesh = mesh_of(to_facts_frame(load_step(str(step_path))))
     views = case_views(str(case_dir))
-    tiles, ious = [], {}
+    tiles, ious, regions = [], {}, {}
     for name in AXIS_VIEWS:
         if name not in views:
             continue
@@ -79,21 +129,49 @@ def _overlay(step_path, case_dir, png_path):
         rgb[A & B] = (150, 150, 150)
         rgb[B & ~A] = (220, 40, 40)
         rgb[A & ~B] = (40, 90, 230)
+        if name in TEXT_VIEWS:
+            min_px = 0.005 * max(B.sum(), 1)
+            regions[name] = (_regions(B & ~A, name, ppm, spec["bbox"], "MISSING (red)", min_px)
+                             + _regions(A & ~B, name, ppm, spec["bbox"], "EXTRA (blue)", min_px))
         im = Image.fromarray(rgb)
         im.thumbnail((360, 360))
-        tile = Image.new("RGB", (380, 400), "white")
-        tile.paste(im, (10, 30))
-        ImageDraw.Draw(tile).text((10, 8), f"{name}  IoU {ious[name]:.2f}", fill="black")
+        k = im.width / A.shape[1]
+        tile = Image.new("RGB", (400, 420), "white")
+        ox, oy = 34, 30
+        tile.paste(im, (ox, oy))
+        d = ImageDraw.Draw(tile)
+        # mm grid in the part frame (bbox min corner at the origin), labelled on two edges
+        uvec = np.array(FIXED_VIEWS[name]["u"], float); vvec = np.array(FIXED_VIEWS[name]["v"], float)
+        an_u, fu = _axis_map(uvec, spec["bbox"], ppm, False)
+        an_v, fv = _axis_map(vvec, spec["bbox"], ppm, True)
+        Lu = spec["bbox"][int(np.argmax(np.abs(uvec)))]; Lv = spec["bbox"][int(np.argmax(np.abs(vvec)))]
+        st = _nice_step(max(Lu, Lv))
+        for mm in np.arange(0, Lu + 1e-6, st):
+            px = (mm if uvec[np.argmax(np.abs(uvec))] > 0 else Lu - mm) * ppm * k
+            x = ox + px
+            if ox <= x <= ox + im.width:
+                d.line([(x, oy), (x, oy + im.height)], fill=(0, 170, 0), width=1)
+                d.text((x - 6, oy + im.height + 3), f"{mm:g}", fill=(0, 120, 0))
+        for mm in np.arange(0, Lv + 1e-6, st):
+            py = (Lv - mm if vvec[np.argmax(np.abs(vvec))] > 0 else mm) * ppm * k
+            y = oy + py
+            if oy <= y <= oy + im.height:
+                d.line([(ox, y), (ox + im.width, y)], fill=(0, 170, 0), width=1)
+                d.text((2, y - 6), f"{mm:g}", fill=(0, 120, 0))
+        su = "" if uvec[np.argmax(np.abs(uvec))] > 0 else "-"
+        sv = "" if vvec[np.argmax(np.abs(vvec))] > 0 else "-"
+        d.text((ox, 8), f"{name}  IoU {ious[name]:.2f}   grid {st:g} mm: {su}{an_u} right, {sv}{an_v} up",
+               fill="black")
         tiles.append(tile)
     if tiles:
-        sheet = Image.new("RGB", (380 * 3, 400 * ((len(tiles) + 2) // 3)), "white")
+        sheet = Image.new("RGB", (400 * 3, 420 * ((len(tiles) + 2) // 3)), "white")
         for i, t in enumerate(tiles):
-            sheet.paste(t, ((i % 3) * 380, (i // 3) * 400))
+            sheet.paste(t, ((i % 3) * 400, (i // 3) * 420))
         sheet.save(png_path)
-    return ious
+    return ious, regions
 
 
-def _feedback(shape, r, spec, ious):
+def _feedback(shape, r, spec, ious, regions=None):
     from eval_tool import cylinders_of, match_groups, to_facts_frame
     bb = to_facts_frame(shape).BoundingBox()
     size = float(np.linalg.norm(spec["bbox"]))
@@ -135,6 +213,12 @@ def _feedback(shape, r, spec, ious):
         lines.append("cylinders from facts.json NOT matched (diameter within 1 %, axis parallel, "
                      "centre on our axis; positions are from the bbox min corner):")
         lines += miss
+    if regions:
+        rl = [f"  {v} view: " + "; ".join(items) for v, items in regions.items() if items]
+        if rl:
+            lines.append("Where the silhouettes differ (largest regions, mm from the bbox min corner, "
+                         "same frame as facts.json; fix these first):")
+            lines += rl
     return "\n".join(lines)
 
 
@@ -144,10 +228,10 @@ def _score(step_path, case_dir, png_path):
     from run_checks import harshest_score
     r = evaluate_case(str(step_path), str(case_dir))
     score, picked = harshest_score(r)
-    ious = _overlay(step_path, case_dir, png_path)
+    ious, regions = _overlay(step_path, case_dir, png_path)
     spec = parse_facts(Path(case_dir) / "facts.json")
     shape = load_step(str(step_path))
-    fb = _feedback(shape, r, spec, ious)
+    fb = _feedback(shape, r, spec, ious, regions)
     # Smooth tie-breaker: "harshest" (r=0.95 with the official leaderboard) has cliffs, e.g. volume
     # and area score 0 until within 20 %, so progress from 67 % to 30 % off is invisible. `rank`
     # adds a small continuous term so the loop and main.py can still tell better from worse.
