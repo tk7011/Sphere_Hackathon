@@ -1,281 +1,133 @@
-# Sphere Forge \#1: Prompt to CAD
+# cad2go
 
-Welcome to Sphere's first hackathon! Can AI generate production-ready 3D CAD models directly from text prompts or images? We're putting it to the test at Sphere Forge #1!
+**Team E · Sphere Forge #1 (Prompt to CAD)**
 
-Your challenge: Build an autonomous agent capable of turning natural language inputs into precise 3D geometry. Submissions will be benchmarked on geometric accuracy against a hidden target component. The team with the highest similarity score takes home the top prize.
+cad2go turns a mechanical design brief and 8 rendered views into a single valid CAD solid (`.stp`). A vision LLM writes CadQuery code. Each attempt runs in a sandbox and is scored against the part's own measurements and silhouettes, and the model gets the score plus an overlay image to repair from. A cheap geometric fallback runs alongside, so every part always gets a usable solid.
 
-# Setup
-
-Each team works in its own **private** repository, created from this template under one of your
-GitHub accounts (or your own GitHub organisation). Organisers don't need access to it: submissions
-are made from your CI to our container registry and bucket, using credentials we give you.
-
-1. Create your repo from this template, and keep it private:
-
-   ```sh
-   gh repo create <your-account>/sphere-forge-<team> --private --clone \
-       --template sphere-energy/hackathon-submission
-   ```
-
-   or use **Use this template → Create a new repository** on GitHub.
-2. Add your teammates under **Settings → Collaborators**.
-3. The organisers will send you two files: `<team>.vars.env` and `<team>.secrets.env`. From inside
-   your repo, load them into GitHub Actions. Do this as the repo's owner: on a personal account,
-   collaborators can't manage secrets.
-
-   ```sh
-   gh variable set -f <team>.vars.env
-   gh secret set -f <team>.secrets.env
-   ```
-
-   Then delete `<team>.secrets.env`, and never commit it. Until these are set, CI runs tests but
-   skips submitting.
-
-CI runs on your account's GitHub Actions minutes (2,000/month free for private repos on a personal
-account).
-
-# Repo overview
-
-# Submission format
-
-Your submission comprises of two parts: i) docker image containing your agent workflow, and ii) your output CAD .stp files. The docker image should be built from the root of the repo, and should contain all dependencies required to run your agent workflow. The output .stp files should be placed in the `artifacts/outputs` directory.
-
-The `artifacts` structure should be:
+## How it works
 
 ```
-artifacts
-├── inputs
-│   ├── test_case_1
-│   │   ├── description.md
-│   │   ├── context.png          (only for some test cases, see below)
-│   │   ├── facts.json
-│   │   └── images
-│   │       ├── view_0_front.png
-│   │       ├── ...
-│   │       └── view_7_iso_back_left_bottom.png
-│   ├── test_case_2
-│   └── ...                      (9 test cases)
-├── outputs
-│   ├── test_case_1.stp
-│   ├── test_case_2.stp
-│   └── ...
+                ┌── 1. fallback box (bbox from facts.json)        → written immediately
+inputs/case ────┼── 2. lazy coder: visual hull, no AI (seconds)   → overwrites the box
+                └── 3. LLM coder: 4 parallel repair chains        → replaces 2 only if it scores higher
 ```
 
-## Inputs
+1. **Safety net.** Before anything else, every case gets a box the size of its `facts.json` bounding box. A missing file scores 0, so nothing is ever left missing.
+2. **Lazy coder** (`lazy_coder.py`). Builds a visual hull: the top, front and right silhouettes are scaled to the bounding box, extruded through the part and intersected. Iso views carve away more, and holes listed unambiguously in `facts.json` are cut. The result is checked to survive a STEP round trip.
+3. **LLM coder** (`llm_coder.py`). Runs in a background thread while the lazy coder works. For each case it runs several independent chains in parallel:
+   - **scratch** chains build the part from nothing;
+   - **hull** chains start from the lazy coder's hull and must *edit* it (cut missing cavities and bores) whenever the hull already scores well;
+   - repeated chains are told to pick a different construction strategy (revolve vs. extrude vs. booleans), so they explore instead of duplicating.
 
-Each test case is one mechanical part, given as a written design brief and rendered views:
+   Each turn the model gets the brief, `facts.json`, the 8 views and its last result's feedback. It returns a short plan and a full CadQuery script.
+4. **Sandbox and scoring** (`cad_runner.py`). Generated code runs in a subprocess with a timeout, since OpenCASCADE isn't thread-safe and generated code can hang. The result is reduced to one valid solid and exported. It is then scored by our own strict proxy evaluator. Feedback is a text breakdown plus a 6-view silhouette overlay: grey where both match, red for missing material, blue for extra material, with mm grid lines.
+5. **Pick the winner.** Per case, the best LLM build replaces the lazy result only if it scores higher on the same proxy.
 
-| file | contents |
+### Proxy evaluator
+
+We can't see the official scorer, so `eval_tool.py` and `run_checks.py` estimate it from `facts.json` and the views alone (no answer files). They give 15+ proxies in four families: volume, surface/contour, dimensions, and holes/genus. Each family contributes its *worst* proxy, so a part can't do well by excelling on one metric:
+
+| family | weight | proxies |
+| --- | --- | --- |
+| volume | 0.30 | volume ratio, inside-hull fraction, axis silhouette IoU, IoU estimate |
+| surface | 0.30 | area ratio, contour match (normal + strict), feature positions, iso silhouette IoU (handedness) |
+| dimensions | 0.20 | bbox per axis, sorted bbox, feature dimensions |
+| holes | 0.20 | exact genus, hole groups, silhouette holes |
+
+### Making the LLM loop behave
+
+- **Anti-gaming.** Volume and surface area are checks, not targets. A script that contains the target totals, or tunes a parameter until they match, is rejected without running. Matching the totals with misplaced material scores worse on 3D overlap.
+- **Restart from best.** If an attempt is worse than the best so far, it is thrown away and the conversation resets to the best state. Two failed runs in a row do the same.
+- **Early stopping.** A chain stops at a score of ≥ 0.97, after a plateau, or when another chain has already solved the case.
+- **Escalation.** Every call uses the base model. A chain that is stuck below 0.9 gets one call to a stronger model.
+- **Genus rule.** The prompt and the feedback both stress the exact through-hole count, since it is pass/fail.
+- **Skills library** (`skills.py`). Helpers preloaded into every generated script: `cyl`, `safe_union`, `safe_cut`, `safe_fillet`, `safe_chamfer`, `polar_array`, `revolve_profile`, `facts_holes` (genus-guarded) and `facts_bosses`. Any boolean or fillet that would break the solid is skipped and reported instead of crashing the run.
+- **Context control.** Only the latest overlay image is kept in the conversation, and images are downscaled to 768 px.
+
+## Repo layout
+
+```
+scripts/
+  main.py          entrypoint: fallback → lazy coder → LLM coder → pick best
+  lazy_coder.py    visual-hull solid from silhouettes + facts.json holes, no AI
+  llm_coder.py     LLM generate / execute / score / repair loop, parallel chains
+  cad_runner.py    sandboxed worker: exec | score | hull; builds feedback + overlay
+  eval_tool.py     strict proxy evaluator (volume, surface, dimensions, holes)
+  run_checks.py    score a folder of .stp files; harshest-per-family combination
+  facts_tools.py   parse facts.json, measure a part, place listed holes/bosses
+  skills.py        helper functions injected into generated CadQuery scripts
+tests/             submission-format checks (inputs complete, outputs are valid solids)
+artifacts/
+  inputs/          practice set (9 parts)
+  outputs/         our generated test_case_<n>.stp (committed, submitted by CI)
+.ci/push.sh        build + push image, upload outputs
+Dockerfile         the frozen agent: dependencies + model settings
+```
+
+## Running
+
+```sh
+uv sync
+python scripts/main.py --input_dir artifacts/inputs --output_dir artifacts/outputs
+```
+
+Score a set of outputs with our proxy:
+
+```sh
+cd scripts && python run_checks.py ../artifacts/inputs ../artifacts/outputs   # also writes scores.csv
+```
+
+Run only the LLM coder on chosen cases:
+
+```sh
+cd scripts && python llm_coder.py ../artifacts/inputs /tmp/out test_case_6 test_case_9
+```
+
+### Configuration
+
+The LLM endpoint is any OpenAI-compatible vision API, read from `OPENAI_BASE_URL`, `OPENAI_API_KEY` and `OPENAI_MODEL`. Our submission uses Claude through Anthropic's OpenAI-compatible endpoint. The settings are frozen in the Dockerfile, and the API key is supplied at run time, never baked into the image.
+
+| variable | value in image | meaning |
+| --- | --- | --- |
+| `OPENAI_BASE_URL` | `https://api.anthropic.com/v1/` | LLM endpoint |
+| `OPENAI_MODEL` | `claude-sonnet-5-5` | base model for every call |
+| `LLM_ESCALATE_MODEL` | `claude-opus-5-5` | used when a chain is stuck |
+| `LLM_ESCALATE_MAX` | `1` | escalations per chain |
+| `LLM_CHAINS` | `scratch,hull,scratch,hull` | parallel chains per case |
+| `LLM_MAX_ITERS` | `5` | attempts per chain |
+| `LLM_MAX_TOKENS` | `32000` | max reply length |
+
+More knobs (`LLM_GOOD_ENOUGH`, `LLM_PATIENCE`, `LLM_EXEC_TIMEOUT_S`, `LLM_IMG_PX`, `LLM_SKILLS`, ...) are documented at the top of `llm_coder.py`. If `OPENAI_MODEL` is unset, the LLM coder is skipped and the lazy coder's output is submitted.
+
+For local development, copy `.env.example` to `.env`. It is ignored by git and Docker.
+
+### Time budget
+
+The full run must finish in 20 minutes. `main.py` budgets 18 minutes, and the LLM coder's deadline is 2.5 minutes before that, which leaves time to compare results and copy the winners. Fallback boxes are written first, so even a run that is killed still leaves valid files.
+
+## Results
+
+Combined score on our internal proxy over the 9 practice parts, as the pipeline grew:
+
+| version | proxy |
 | --- | --- |
-| `description.md` | design brief: function, envelope, features with exact dimensions in mm |
-| `images/view_*.png` | 8 orthographic views of the part, 1024 px |
-| `context.png` | the part highlighted in orange inside its assembly. **Optional**: only present for parts taken from an assembly, so your pipeline must work without it |
-| `facts.json` | measurements the brief was written from: bounding box, volume, hole/fillet inventory, ... |
+| lazy coder only | 0.449 |
+| + LLM CadQuery coder with repair loop | 0.730 |
+| + best-of-2 chains (scratch + hull), Opus escalation | 0.888 |
+| + skills library, restart-from-best, anti-gaming (honest scoring) | 0.857 |
+| final: Sonnet + Opus, 4 chains | test_case_6 went from 0.43 to 0.88 |
 
-All views are orthographic and rendered in the part's own X/Y/Z frame:
+The dip from 0.888 to 0.857 is deliberate. It came from rejecting solutions that matched the volume total with misplaced material.
 
-| file | camera |
-| --- | --- |
-| `view_0_front` | looking along +Y: X to the right, Z up |
-| `view_1_back` | looking along -Y: X to the left, Z up |
-| `view_2_left` | looking along +X: Y to the left, Z up |
-| `view_3_right` | looking along -X: Y to the right, Z up |
-| `view_4_top` | looking along -Z: X to the right, Y up |
-| `view_5_bottom` | looking along +Z: X to the right, Y down |
-| `view_6_iso_front_right_top` | isometric from +X, -Y, +Z |
-| `view_7_iso_back_left_bottom` | isometric from -X, +Y, -Z |
+## Submission
 
-Positions in `description.md` are in mm from the minimum corner of the part's bounding box.
+Merging to `main` triggers CI (`.github/workflows/ci.yaml`): tests, an image build, a push to the organisers' registry, and an upload of `artifacts/outputs/`. PRs only run tests and the build. The organiser credentials are stored as GitHub Actions variables and secrets, not in the repo.
 
-The inputs committed here are the **practice set**: the leaderboard scores your outputs for these
-parts live during the hackathon. The final ranking re-runs the top teams' images on a **hidden
-set** of 9 different parts, in exactly this format (3 simple, 3 medium, 3 complex). Build for
-parts you haven't seen, not for these 9.
-
-## Outputs
-
-Your agent workflow should process each test case and generate a corresponding .stp file in the
-`outputs` directory: one solid per test case, in millimetres. The naming convention is
-`test_case_<n>.stp` where `<n>` is the test case number. <b><u>This naming convention is
-strict</u></b>, including the `.stp` extension. A missing, broken or non-solid file scores 0 for
-that test case. Position and orientation do not matter; size and handedness do. You should commit
-the output files (overwrite).
-
-Your image is run as `python scripts/main.py --input_dir <inputs> --output_dir <outputs>`, with
-`<inputs>` laid out like `artifacts/inputs`. Keep that entrypoint and those arguments.
-
-We have provided [artifacts/example_outputs](./artifacts/example_outputs) as reference for the expected output format.
-
-# Submission flow
-
-The repo is set up to faciliate the submission of your agent workflow with the inclusion of some CI boilerplate. The recommended submission flow is as follows:
-
-1. Create a development branch for a set of changes to your agent workflow, e.g. `feat-agent-orchestration`
-2. Make your changes and test them locally (simplest case run directly on VM)
-3. Create PR to merge your changes into the `main` branch
-4. CI on PR branch will run tests and build the docker image to ensure your changes are valid
-5. Upon successful merge to `main` (once your repo is configured, see [Setup](#setup)), CI will i) rebuild the docker image, ii) push the image to the submission container registry (ECR), and iii) upload your committed output .stp files to the submission bucket (S3). Each submission is tied to its commit and can't be overwritten, so re-running CI for an already-submitted commit fails; push a new commit instead.
-6. Our eval pipeline will detect the new submission and run the evaluation automatically, updating the leaderboard with your score.
-
-You are free to adjust the workflow to your needs, i.e. using `dev` branches and only merging stable versions to `main` etc. The current CI boilerplate is setup to push built images to the submission registry upon each successful merge to the `main` branch. You can also submit manually from the root of the repo, with the organisers' files loaded into your environment:
+To check the image the way it is judged (non-root, read-only inputs):
 
 ```sh
-set -a; source <team>.vars.env; source <team>.secrets.env; set +a
-./.ci/push.sh
-```
-
-<u><b>Ensure you do not alter the submission format however</b></u>. Submissions in unexpected formats will fail to be evaluated and will not be scored.
-
-# Runtime limits
-
-Your image is run under these limits when we re-run it after code freeze
-([Code-freeze handover](#code-freeze-handover)):
-
-| Limit | Value |
-| --- | --- |
-| Wall-clock time | **20 minutes** end to end, for the full run over all test cases |
-| GPU | One NVIDIA RTX PRO 6000 |
-| VRAM | **96 GB** in total. Everything your pipeline runs on the GPU (models, KV cache, CAD tooling) must fit in this |
-
-Test your pipeline end to end on a single RTX PRO 6000 before you submit, and leave some headroom
-on both time and memory.
-
-# VM Access
-
-VMs are provided through [NVIDIA Brev](https://brev.nvidia.com). For anything not covered here,
-see the [Brev docs](https://docs.nvidia.com/brev/latest/).
-
-## Install and log in
-
-Follow [CLI getting started](https://docs.nvidia.com/brev/latest/cli/getting-started). In short:
-
-```sh
-# macOS
-brew install brevdev/homebrew-brev/brev
-
-# Linux / WSL (don't run with sudo)
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/brevdev/brev-cli/main/bin/install-latest.sh)"
-
-brev --version
-brev login            # opens a browser to sign in
-```
-
-## Connect to your instance
-
-See [CLI connectivity](https://docs.nvidia.com/brev/latest/cli/connectivity) and
-[instance management](https://docs.nvidia.com/brev/latest/cli/instance-management).
-
-```sh
-brev list                       # list instances in your org
-brev shell <instance>           # open a shell (alias: brev ssh)
-brev open <instance>            # open in VS Code (or: brev open <instance> cursor)
-brev exec <instance> "nvidia-smi"
-```
-
-`brev` manages your SSH config for you, so a plain `ssh <instance>` also works. Run `brev refresh`
-if you created the instance in the web console, or if you restarted it (its IP may have changed).
-
-## Hosting an LLM and tunnelling to it
-
-You can serve a model on your Brev instance (for example with [vLLM](https://docs.vllm.ai)) and
-reach it from your laptop through an SSH tunnel:
-
-```sh
-# On the instance: serve an OpenAI-compatible API on port 8000
-vllm serve <model> --port 8000 --api-key <your-key>
-
-# On your laptop: forward local port 8000 to port 8000 on the instance
-brev port-forward <instance> --port 8000:8000
-# or with plain ssh:
-ssh -N -L 8000:localhost:8000 <instance>
-```
-
-The endpoint is now at `http://localhost:8000/v1` on your laptop. If you run your agent in a local
-Docker container, `localhost` points at the container itself, not your laptop. Use
-`http://host.docker.internal:8000/v1` instead. On Linux, also pass
-`--add-host=host.docker.internal:host-gateway` to `docker run`.
-
-`brev port-forward` takes one port mapping per command. Run it once for each port you need.
-
-The tunnel is for development only. When we run your image after code freeze there is no tunnel:
-see [Code-freeze handover](#code-freeze-handover).
-
-# Configuration
-
-Your agent's configuration lives in two places:
-
-- **Everything that defines your agent goes into the image**: model name, prompts, temperatures,
-  tool settings, in code, config files or `ENV` lines in the [Dockerfile](Dockerfile). It's frozen
-  with your commit, so the image we re-run after code freeze is the agent that produced your
-  submitted outputs.
-- **Read the LLM endpoint from `OPENAI_BASE_URL` and `OPENAI_API_KEY`.** The OpenAI Python SDK
-  picks both up by itself (`OpenAI()`), and most other clients take them as arguments:
-
-  ```python
-  import os
-  from openai import OpenAI
-
-  client = OpenAI()  # reads OPENAI_BASE_URL and OPENAI_API_KEY
-  model = os.environ.get("OPENAI_MODEL", "<your model>")
-  ```
-
-  Set your development values as `ENV` in the Dockerfile (there are commented lines to start
-  from), so the image you submit runs as it is. Other variables your agent reads, e.g. a second
-  endpoint, work the same way; just list them in your handover file below.
-
-A local `.env` is fine for development: copy [.env.example](.env.example). It's ignored by git
-and by `docker build`, so nothing in the image may depend on it. Whatever you put in the
-Dockerfile ends up in your image in our registry, which only your team and the organisers can
-pull: the key for your own vLLM endpoint is fine there, a personal provider key isn't.
-
-## Code-freeze handover
-
-After code freeze we re-run the top teams' images on our own machine, with your handed-over
-environment, as a non-root user, killed after 20 minutes:
-
-```sh
-docker run --env-file <team>.env -v <inputs>:/data/inputs:ro -v <outputs>:/data/outputs <your image> \
-    python scripts/main.py --input_dir /data/inputs --output_dir /data/outputs
-```
-
-1. **On the practice inputs**: the files it writes must match the outputs you submitted for that
-   commit. A mismatch doesn't change your score by itself, but we review it by hand.
-2. **On the hidden inputs**: these outputs decide the final ranking.
-
-So at code freeze, **send the organisers `<team>.env`**: every environment variable your agent
-reads, with the values for these runs. One `KEY=VALUE` per line, without quotes or `export`:
-
-```sh
-OPENAI_BASE_URL=http://<your Brev instance's public address>:8000/v1
-OPENAI_API_KEY=<the --api-key your vLLM serves with>
-OPENAI_MODEL=<model>      # and anything else your agent reads
-```
-
-It's passed to your container on top of the `ENV` in your image, so its values win. We may edit
-it to keep your runs working, e.g. if your instance's address changes, and we'll tell you if we
-do; tell us if anything changes after you've sent it. Your endpoint must:
-
-- **be reachable from the internet, without a tunnel.** `localhost` and `host.docker.internal`
-  only work on your laptop. Expose the port through Brev (see the
-  [Brev docs](https://docs.nvidia.com/brev/latest/)) and keep `--api-key` on.
-- **serve the same model, with the same settings, as when you made your submitted outputs**, and
-  stay up until judging ends. If it's down or has changed, your runs fail or stop matching.
-
-Check both before you hand over, from a machine that isn't tunnelled to your instance, by
-running your image exactly as we will:
-
-```sh
-curl -H "Authorization: Bearer $OPENAI_API_KEY" "$OPENAI_BASE_URL/models"   # with <team>.env loaded
-docker build --platform linux/amd64 -t my-agent .
-mkdir -p out && docker run --rm --user "$(id -u):$(id -g)" --env-file <team>.env \
+docker build --platform linux/amd64 -t cad2go .
+mkdir -p out && docker run --rm --user "$(id -u):$(id -g)" --env-file team-e.env \
     -v "$PWD/artifacts/inputs:/data/inputs:ro" -v "$PWD/out:/data/outputs" \
-    my-agent python scripts/main.py --input_dir /data/inputs --output_dir /data/outputs
+    cad2go python scripts/main.py --input_dir /data/inputs --output_dir /data/outputs
 ```
-
-`out/` should then match your committed `artifacts/outputs/`. Write only to the output directory
-and `/tmp`: the container doesn't run as root.
-
-
-# Evaluation
-
-The eval pipeline is hidden from the participants, and will run automatically in the background upon each new submission bundle, i.e. each new set of docker image + .stp files pushed to the submission registries. Scores are computed and stored in the leaderboard, which will be visible to everyone. Race other teams to the top by submitting new pipelines and improving your agent's performance!
